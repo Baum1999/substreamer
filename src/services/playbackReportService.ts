@@ -8,12 +8,18 @@
  * This is NOT scrobbling. `subsonicService.reportPlayback` always sets
  * `ignoreScrobble`, because `scrobbleService` already submits plays through
  * `scrobble.view`.
+ *
+ * Additionally, if Live Sync is enabled, this service also sends playback state
+ * updates to the WebSocket-based sync server for real-time synchronization
+ * across multiple clients.
  */
 
 import { playbackSettingsStore } from '../store/playbackSettingsStore';
+import { liveSyncStore } from '../store/liveSyncStore';
 import { isExcluded } from './scrobbleService';
 import { supportsExtension } from './serverCapabilityService';
 import { reportPlayback, type Child, type PlaybackReportState } from './subsonicService';
+import { sendPlaybackState as sendLiveSyncPlaybackState } from './liveSyncService';
 
 export type { PlaybackReportState };
 
@@ -37,8 +43,17 @@ function canReport(song: Child | null, playlistId?: string): song is Child {
 }
 
 /**
+ * Check if Live Sync is enabled and we have a session
+ */
+function canLiveSync(): boolean {
+  const liveSyncState = liveSyncStore.getState();
+  return liveSyncState.enabled && !!liveSyncState.sessionId;
+}
+
+/**
  * Report a state transition. Fire-and-forget: the server's view of "now playing"
  * is ephemeral, so a failed report is not worth surfacing or retrying.
+ * Also sends to Live Sync server if enabled.
  */
 export async function reportPlaybackState(
   state: PlaybackReportState,
@@ -47,12 +62,24 @@ export async function reportPlaybackState(
   playlistId?: string,
 ): Promise<void> {
   if (!canReport(song, playlistId)) return;
+  
+  // Send to Subsonic server via HTTP
   await reportPlayback({
     id: song.id,
     state,
     positionMs: Math.max(0, Math.round(positionSec * 1000)),
     playbackRate: playbackSettingsStore.getState().playbackRate,
   });
+  
+  // Send to Live Sync server via WebSocket (if enabled)
+  if (canLiveSync()) {
+    sendLiveSyncPlaybackState(
+      state,
+      song,
+      Math.max(0, Math.round(positionSec * 1000)),
+      playbackSettingsStore.getState().playbackRate
+    );
+  }
 }
 
 /**
@@ -76,6 +103,7 @@ export function reportPlaybackPosition(
  * starting. `starting` opens the server-side session and `playing` puts a real
  * state on it — Navidrome's tracker treats them as distinct steps, and a
  * `starting` arriving late on an already-playing session is ignored.
+ * Also sends to Live Sync server if enabled.
  */
 export async function reportTrackChange(
   outgoing: Child | null,

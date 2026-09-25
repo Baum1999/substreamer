@@ -9,6 +9,7 @@ import { GradientBackground } from '../components/GradientBackground';
 import { BackgroundPlaybackCard } from '../components/settings/BackgroundPlaybackCard';
 import { DownloadingCard } from '../components/settings/DownloadingCard';
 import { EqualizerCard } from '../components/settings/EqualizerCard';
+import { LiveSyncCard } from '../components/settings/LiveSyncCard';
 import { LookaheadCacheCard } from '../components/settings/LookaheadCacheCard';
 import { PlaybackModeCard } from '../components/settings/PlaybackModeCard';
 import { PlaybackReportCard } from '../components/settings/PlaybackReportCard';
@@ -126,6 +127,7 @@ export function SettingsPlaybackScreen() {
           <RemoteControlsCard />
           <PlayQueueSyncCard />
           <PlaybackReportCard />
+          <LiveSyncCard />
           {/* Battery-optimization exemption — affects background playback, so it
               lives here under Sound & Playback (Android-only; renders null on iOS). */}
           <BackgroundPlaybackCard />

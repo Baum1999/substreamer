@@ -17,5 +17,13 @@ try {
   console.error('[index] playerBootstrap failed:', e);
 }
 
+// Initialize Live Sync service for real-time playback synchronization
+try {
+  require('./src/services/liveSyncBootstrap');
+} catch (e) {
+  // eslint-disable-next-line no-console
+  console.error('[index] liveSyncBootstrap failed:', e);
+}
+
 // Register the expo-router root component. MUST run even if bootstrap threw.
 require('expo-router/entry');

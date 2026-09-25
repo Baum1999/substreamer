@@ -8,16 +8,22 @@
  * Every Subsonic server we have source for implements both endpoints, so there
  * is no capability gate; a server that does not answer surfaces as a failure the
  * caller reports to the user.
+ *
+ * Additionally, if Live Sync is enabled, this service also sends queue updates
+ * to the WebSocket-based sync server for real-time synchronization across
+ * multiple clients.
  */
 
 import { playerStore } from '../store/playerStore';
 import { playbackSettingsStore } from '../store/playbackSettingsStore';
+import { liveSyncStore } from '../store/liveSyncStore';
 import {
   getPlayQueue,
   savePlayQueue,
   type Child,
   type ServerPlayQueue,
 } from './subsonicService';
+import { sendQueueUpdate as sendLiveSyncQueueUpdate } from './liveSyncService';
 
 /**
  * How many bytes of `&id=…` parameters one save may spend.
@@ -83,18 +89,31 @@ export function selectIdsWithinBudget(
 
 /**
  * Push the current queue, cursor and position to the server. Returns false when
- * there is nothing to save or the server rejected it.
+ * there is nothing to save or the server rejected it. Also sends to Live Sync server.
  */
 export async function saveQueueToServer(): Promise<boolean> {
   const { queue, currentTrackIndex, position } = playerStore.getState();
   const selection = selectIdsWithinBudget(queue, currentTrackIndex ?? 0);
   if (!selection) return false;
 
-  return savePlayQueue({
+  // Save to Subsonic server via HTTP
+  const result = await savePlayQueue({
     ids: selection.ids,
     currentIndex: selection.index,
     positionMs: Math.max(0, Math.round(position * 1000)),
   });
+
+  // Also send to Live Sync server via WebSocket (if enabled)
+  const liveSyncState = liveSyncStore.getState();
+  if (liveSyncState.enabled && liveSyncState.sessionId) {
+    sendLiveSyncQueueUpdate(
+      queue,
+      currentTrackIndex ?? 0,
+      Math.max(0, Math.round(position * 1000))
+    );
+  }
+
+  return result;
 }
 
 /** Read the queue the server holds, or `null` when it has none. */

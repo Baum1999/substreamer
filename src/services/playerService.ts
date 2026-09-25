@@ -37,6 +37,12 @@ import {
   flushQueueToServer,
   onTrackChangedForQueueSync,
 } from './playQueueSyncService';
+import {
+  connect,
+  disconnect,
+  sendQueueUpdate as sendLiveSyncQueueUpdate,
+} from './liveSyncService';
+import { liveSyncStore } from '../store/liveSyncStore';
 import { registerPlayerPlayStatListener } from './playStatsService';
 import { syncProxyUpstreams } from './sslTrustService';
 import { getLocalTrackUri, waitForTrackMapsReady } from './musicCacheService';
@@ -180,6 +186,15 @@ export async function initPlayer(): Promise<void> {
     } else if (isPlaying && previous === 'paused') {
       void reportPlaybackState('playing', store.currentTrack, store.position, playlistIdFor(store.currentTrack));
     }
+    
+    // Live Sync: Manage WebSocket connection based on playback state
+    const liveSyncState = liveSyncStore.getState();
+    if (liveSyncState.enabled && liveSyncState.sessionId) {
+      if (isPlaying || isPaused) {
+        // Ensure WebSocket is connected when playback is active
+        connect();
+      }
+    }
   });
 
   // --- Progress → store. Foreground 500ms; near-paused (10s) while backgrounded
@@ -221,8 +236,25 @@ export async function initPlayer(): Promise<void> {
       // The queue is unchanged here — only the cursor moved, so this is one UPDATE.
       if (index != null && index >= 0) persistCurrentIndex(index);
       onTrackChangedForQueueSync();
+      
+      // Live Sync: Send queue update when track changes
+      const liveSyncState = liveSyncStore.getState();
+      if (liveSyncState.enabled && liveSyncState.sessionId) {
+        const store = playerStore.getState();
+        sendLiveSyncQueueUpdate(
+          store.queue,
+          index ?? 0,
+          Math.max(0, Math.round(store.position * 1000))
+        );
+      }
     } else {
       playerStore.getState().setCurrentTrack(null, null);
+      
+      // Live Sync: Clear queue when playback ends
+      const liveSyncState = liveSyncStore.getState();
+      if (liveSyncState.enabled && liveSyncState.sessionId) {
+        sendLiveSyncQueueUpdate([], 0, 0);
+      }
     }
     // Start a fresh playthrough for the incoming track.
     activeScrobbleIndex = index != null && index >= 0 ? index : null;
