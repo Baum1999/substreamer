@@ -15,11 +15,9 @@
  */
 
 import { playbackSettingsStore } from '../store/playbackSettingsStore';
-import { liveSyncStore } from '../store/liveSyncStore';
 import { isExcluded } from './scrobbleService';
 import { supportsExtension } from './serverCapabilityService';
 import { reportPlayback, type Child, type PlaybackReportState } from './subsonicService';
-import { sendPlaybackState as sendLiveSyncPlaybackState } from './liveSyncService';
 
 export type { PlaybackReportState };
 
@@ -43,14 +41,6 @@ function canReport(song: Child | null, playlistId?: string): song is Child {
 }
 
 /**
- * Check if Live Sync is enabled and we have a session
- */
-function canLiveSync(): boolean {
-  const liveSyncState = liveSyncStore.getState();
-  return liveSyncState.enabled && !!liveSyncState.sessionId;
-}
-
-/**
  * Report a state transition. Fire-and-forget: the server's view of "now playing"
  * is ephemeral, so a failed report is not worth surfacing or retrying.
  * Also sends to Live Sync server if enabled.
@@ -70,16 +60,6 @@ export async function reportPlaybackState(
     positionMs: Math.max(0, Math.round(positionSec * 1000)),
     playbackRate: playbackSettingsStore.getState().playbackRate,
   });
-  
-  // Send to Live Sync server via WebSocket (if enabled)
-  if (canLiveSync()) {
-    sendLiveSyncPlaybackState(
-      state,
-      song,
-      Math.max(0, Math.round(positionSec * 1000)),
-      playbackSettingsStore.getState().playbackRate
-    );
-  }
 }
 
 /**

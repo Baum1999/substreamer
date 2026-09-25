@@ -16,14 +16,12 @@
 
 import { playerStore } from '../store/playerStore';
 import { playbackSettingsStore } from '../store/playbackSettingsStore';
-import { liveSyncStore } from '../store/liveSyncStore';
 import {
   getPlayQueue,
   savePlayQueue,
   type Child,
   type ServerPlayQueue,
 } from './subsonicService';
-import { sendQueueUpdate as sendLiveSyncQueueUpdate } from './liveSyncService';
 
 /**
  * How many bytes of `&id=…` parameters one save may spend.
@@ -102,16 +100,6 @@ export async function saveQueueToServer(): Promise<boolean> {
     currentIndex: selection.index,
     positionMs: Math.max(0, Math.round(position * 1000)),
   });
-
-  // Also send to Live Sync server via WebSocket (if enabled)
-  const liveSyncState = liveSyncStore.getState();
-  if (liveSyncState.enabled && liveSyncState.sessionId) {
-    sendLiveSyncQueueUpdate(
-      queue,
-      currentTrackIndex ?? 0,
-      Math.max(0, Math.round(position * 1000))
-    );
-  }
 
   return result;
 }

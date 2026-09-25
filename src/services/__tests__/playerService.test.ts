@@ -85,6 +85,9 @@ jest.mock('../../store/offlineModeStore', () => ({
 }));
 
 jest.mock('../subsonicService');
+// Live Sync v1.1: playerService registriert nur seine Steuerfunktionen hier —
+// der echte Service zieht expo-Native-Module, die in dieser Suite nicht laufen.
+jest.mock('../liveSyncService', () => ({ registerPlayerControls: jest.fn() }));
 
 const mockPersistQueue = jest.fn();
 const mockPersistCurrentIndex = jest.fn();

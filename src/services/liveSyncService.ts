@@ -1,460 +1,479 @@
 /**
- * Live Sync Service - WebSocket-based real-time synchronization
+ * Live Sync Service - WebSocket-Synchronisation nach PROTOCOL.md v1.1
  *
- * Connects to a separate sync server (e.g., music.lenlenhoff.de/livesync/ws)
- * to enable real-time playback synchronization across multiple clients.
+ * Gruppe = Navidrome-User (implizit über die Authentifizierung), kein
+ * Session-Konzept mehr. Der Owner sendet heartbeats, alle anderen Geräte
+ * sind Betrachter/Fernbedienungen und können übernehmen:
+ * - implizit: lokales Play während ein anderes Gerät Owner ist
+ * - nahtlos (resume): Queue + Position des Owners laden und weiterplayen
  *
- * This service works alongside the existing HTTP-based sync services:
- * - playbackReportService.ts (OpenSubsonic playbackReport extension)
- * - playQueueSyncService.ts (Subsonic savePlayQueue/getPlayQueue)
- *
- * The sync server is expected to:
- * 1. Accept WebSocket connections at /livesync/ws
- * 2. Handle session management (create, join, leave)
- * 3. Broadcast playback state changes to all participants
- * 4. Handle queue synchronization
+ * Spieler-Anbindung: playerService registriert seine Steuerfunktionen per
+ * registerPlayerControls() (Import-Richtung bewusst nur playerService →
+ * hier, kein zirkulärer Import).
  */
 
-import { fireAndForget } from '../utils/fireAndForget';
-import { playbackSettingsStore } from '../store/playbackSettingsStore';
-import { liveSyncStore } from '../store/liveSyncStore';
-import { playerStore } from '../store/playerStore';
-import type { Child, PlaybackReportState } from './subsonicService';
+import * as ExpoCrypto from 'expo-crypto';
 
-// Reconnect delays with exponential backoff (in ms)
+import { authStore } from '../store/authStore';
+import { deviceIdentityStore } from '../store/deviceIdentityStore';
+import { liveSyncStore, type LiveSyncGroupState } from '../store/liveSyncStore';
+import { playerStore } from '../store/playerStore';
+import { fireAndForget } from '../utils/fireAndForget';
+import { getApi, normalizeServerUrl } from './subsonicService';
+import type { Child } from './subsonicService';
+
+const HEARTBEAT_INTERVAL_MS = 3000;
+const PING_INTERVAL_MS = 30000;
+const PONG_TIMEOUT_MS = 60000;
+const SUPPRESS_AUTO_TAKEOVER_MS = 800;
 const RECONNECT_DELAYS = [1000, 2000, 5000, 10000, 30000];
 const MAX_RECONNECT_DELAY = 60000;
 
-/**
- * Message types for WebSocket communication
- */
-export interface LiveSyncMessage {
-  type: string;
-  sessionId?: string;
-  clientId?: string;
-  timestamp: number;
+/** Steuerfunktionen des Players, von playerService registriert. */
+export interface LiveSyncPlayerControls {
+  togglePlayPause: () => Promise<void>;
+  skipToNext: () => Promise<void>;
+  skipToPrevious: () => Promise<void>;
+  seekTo: (positionSec: number) => Promise<void>;
+  restoreServerQueue: (queue: Child[], index: number, positionSec: number) => Promise<boolean>;
 }
 
-export interface RegisterMessage extends LiveSyncMessage {
-  type: 'register';
-  sessionId: string;
-  clientId: string;
-  userName: string;
-}
+let playerControls: LiveSyncPlayerControls | null = null;
 
-export interface PlaybackStateMessage extends LiveSyncMessage {
-  type: 'playbackState';
-  state: PlaybackReportState;
-  trackId: string | null;
-  positionMs: number;
-  playbackRate: number;
-}
-
-export interface QueueUpdateMessage extends LiveSyncMessage {
-  type: 'queueUpdate';
-  queue: string[];
-  currentIndex: number;
-  positionMs: number;
-}
-
-export interface SessionMessage extends LiveSyncMessage {
-  type: 'session';
-  action: 'create' | 'join' | 'leave' | 'end';
-  sessionId: string;
-  hostClientId?: string;
-  participantClientIds?: string[];
-}
-
-export interface PingMessage extends LiveSyncMessage {
-  type: 'ping';
-}
-
-export interface PongMessage extends LiveSyncMessage {
-  type: 'pong';
-}
-
-export type IncomingMessage = 
-  | PlaybackStateMessage
-  | QueueUpdateMessage
-  | SessionMessage
-  | PingMessage
-  | PongMessage;
-
-export type OutgoingMessage = 
-  | RegisterMessage
-  | PlaybackStateMessage
-  | QueueUpdateMessage
-  | SessionMessage
-  | PingMessage;
-
-// Global WebSocket instance
 let ws: WebSocket | null = null;
 let reconnectAttempt = 0;
 let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
-let pingTimer: ReturnType<typeof setTimeout> | null = null;
-let lastPingTime = 0;
+let heartbeatTimer: ReturnType<typeof setInterval> | null = null;
+let pingTimer: ReturnType<typeof setInterval> | null = null;
 let lastPongTime = 0;
 
-/**
- * Generate a unique client ID for this device/session
- */
-function generateClientId(): string {
-  // Use existing client ID from request if available, or generate new
-  const existing = liveSyncStore.getState().clientId;
-  if (existing) return existing;
-  
-  // Generate a random client ID
-  const random = Math.random().toString(36).substring(2, 15) + 
-                Math.random().toString(36).substring(2, 15);
-  return `substreamer-${random}`;
-}
+/** Epoch aus dem letzten welcome/state/granted — Fencing-Token für Takeover. */
+let epoch = 0;
+let isOwner = false;
+/** Bis zu diesem Timestamp keine impliziten Takeovers (remote-initiierte Aktionen). */
+let suppressAutoTakeoverUntil = 0;
+/** Queue-Darstellung des letzten gesendeten Heartbeats (null = noch nichts gesendet). */
+let lastSentQueueKey: string | null = null;
+/** Nach Duplikat-Kick (PROTOCOL.md v1.1) nicht automatisch neu verbinden. */
+let blockedByDuplicateDeviceId = false;
+let playerWatcherUnsubscribe: (() => void) | null = null;
 
 /**
- * Get the WebSocket URL for the sync server
+ * Subsonic-Credential-Querystring für hello bauen: `u=...&t=...&s=...`
+ * (token/salt) bzw. legacy `u=...&p=enc:...`. Das Relay prüft ihn per
+ * ping.view gegen seinen eigenen Navidrome — die Server-URL wird nie
+ * mitgeschickt (SSRF-Schutz, siehe PROTOCOL.md).
  */
+async function buildCredential(): Promise<string | null> {
+  const { isLoggedIn, username, password, legacyAuth } = authStore.getState();
+  if (!isLoggedIn || !username || !password) return null;
+
+  const u = encodeURIComponent(username);
+  if (legacyAuth) {
+    const hex = Array.from(password)
+      .map((c) => c.charCodeAt(0).toString(16).padStart(2, '0'))
+      .join('');
+    return `u=${u}&p=enc:${hex}`;
+  }
+
+  const randomBytes = await ExpoCrypto.getRandomBytesAsync(12);
+  const salt = Array.from(randomBytes)
+    .map((b) => b.toString(16).padStart(2, '0'))
+    .join('');
+  const token = await ExpoCrypto.digestStringAsync(
+    ExpoCrypto.CryptoDigestAlgorithm.MD5,
+    password + salt,
+    { encoding: ExpoCrypto.CryptoEncoding.HEX },
+  );
+  return `u=${u}&t=${token}&s=${salt}`;
+}
+
+/** WebSocket-URL des Relays: gleiche Host wie der Music-Server, Pfad /livesync/ws. */
 function getSyncServerUrl(): string | null {
-  const serverInfo = playbackSettingsStore.getState();
-  const baseUrl = serverInfo.serverUrl;
-  
-  if (!baseUrl) return null;
-  
-  // Replace http:// or https:// with ws:// or wss://
-  const wsUrl = baseUrl
-    .replace(/^https:/, 'wss:')
-    .replace(/^http:/, 'ws:');
-  
-  // Ensure the path is correct
-  const url = new URL(wsUrl);
-  return `${url.protocol}//${url.host}/livesync/ws`;
+  const { isLoggedIn, serverUrl } = authStore.getState();
+  if (!isLoggedIn || !serverUrl) return null;
+  const base = normalizeServerUrl(serverUrl);
+  return base.replace(/^https:/, 'wss:').replace(/^http:/, 'ws:') + '/livesync/ws';
 }
 
 /**
- * Handle incoming WebSocket messages
+ * Aktuelle Position der Gruppe extrapolieren (PROTOCOL.md: nie das
+ * zuletzt broadcastete positionMs direkt anzeigen).
  */
-function handleMessage(event: MessageEvent): void {
+export function extrapolatePositionMs(group: LiveSyncGroupState): number {
+  return group.positionMs + (group.isPlaying ? Math.max(0, Date.now() - group.positionServerTs) : 0);
+}
+
+function suppressAutoTakeover(): void {
+  suppressAutoTakeoverUntil = Date.now() + SUPPRESS_AUTO_TAKEOVER_MS;
+}
+
+function setOwnerState(owner: boolean): void {
+  isOwner = owner;
+  liveSyncStore.getState().setOwner(owner);
+  if (!owner) lastSentQueueKey = null;
+}
+
+function applyGroupState(group: LiveSyncGroupState): void {
+  epoch = group.epoch;
+  setOwnerState(group.activeDeviceId === deviceIdentityStore.getState().deviceId);
+  liveSyncStore.getState().setGroup(group);
+}
+
+/**
+ * state-Nachricht: queue/queueIndex sind nur bei Änderung enthalten
+ * (Feld abwesend = unverändert, siehe PROTOCOL.md v1.1).
+ */
+function applyStateMessage(msg: Record<string, unknown> & LiveSyncGroupState): void {
+  const store = liveSyncStore.getState();
+  const previous = store.group;
+  const merged: LiveSyncGroupState = {
+    activeDeviceId: msg.activeDeviceId,
+    epoch: msg.epoch,
+    trackId: msg.trackId,
+    positionMs: msg.positionMs,
+    positionServerTs: msg.positionServerTs,
+    isPlaying: msg.isPlaying,
+    queue: 'queue' in msg ? msg.queue : previous?.queue ?? null,
+    queueIndex: 'queueIndex' in msg ? msg.queueIndex : previous?.queueIndex ?? null,
+    devices: msg.devices,
+  };
+  applyGroupState(merged);
+}
+
+function send(msg: Record<string, unknown>): boolean {
+  if (!ws || ws.readyState !== WebSocket.OPEN) return false;
   try {
-    const message: IncomingMessage = JSON.parse(event.data as string);
-    const state = liveSyncStore.getState();
-    
-    switch (message.type) {
-      case 'playbackState':
-        handlePlaybackStateMessage(message as PlaybackStateMessage);
-        break;
-      case 'queueUpdate':
-        handleQueueUpdateMessage(message as QueueUpdateMessage);
-        break;
-      case 'session':
-        handleSessionMessage(message as SessionMessage);
-        break;
-      case 'pong':
-        lastPongTime = Date.now();
-        break;
-      case 'ping':
-        // Respond to ping
-        sendMessage({ type: 'pong', timestamp: Date.now() });
-        break;
-      default:
-        console.warn('[LiveSync] Unknown message type:', message.type);
-    }
-  } catch (error) {
-    console.error('[LiveSync] Error parsing message:', error);
-  }
-}
-
-/**
- * Handle playback state messages from other clients
- */
-function handlePlaybackStateMessage(message: PlaybackStateMessage): void {
-  const state = liveSyncStore.getState();
-  const playerState = playerStore.getState();
-  
-  // Only process if we're in the same session and not the sender
-  if (!state.sessionId || message.sessionId !== state.sessionId) return;
-  if (message.clientId === state.clientId) return;
-  
-  // Update remote playback state
-  liveSyncStore.getState().setRemotePlaybackState({
-    clientId: message.clientId,
-    state: message.state,
-    trackId: message.trackId,
-    positionMs: message.positionMs,
-    playbackRate: message.playbackRate,
-    timestamp: message.timestamp,
-  });
-}
-
-/**
- * Handle queue update messages from other clients
- */
-function handleQueueUpdateMessage(message: QueueUpdateMessage): void {
-  const state = liveSyncStore.getState();
-  
-  // Only process if we're in the same session
-  if (!state.sessionId || message.sessionId !== state.sessionId) return;
-  
-  // Update remote queue state
-  liveSyncStore.getState().setRemoteQueue({
-    clientId: message.clientId,
-    queue: message.queue,
-    currentIndex: message.currentIndex,
-    positionMs: message.positionMs,
-    timestamp: message.timestamp,
-  });
-}
-
-/**
- * Handle session management messages
- */
-function handleSessionMessage(message: SessionMessage): void {
-  const state = liveSyncStore.getState();
-  
-  switch (message.action) {
-    case 'create':
-      if (message.hostClientId === state.clientId) {
-        liveSyncStore.getState().setIsHost(true);
-      }
-      liveSyncStore.getState().setParticipants(message.participantClientIds || []);
-      break;
-    case 'join':
-      liveSyncStore.getState().setParticipants(message.participantClientIds || []);
-      break;
-    case 'leave':
-    case 'end':
-      if (message.clientId === state.clientId) {
-        disconnect();
-      }
-      liveSyncStore.getState().setParticipants(
-        (message.participantClientIds || []).filter(id => id !== message.clientId)
-      );
-      break;
-  }
-}
-
-/**
- * Send a message through the WebSocket
- */
-export function sendMessage(message: OutgoingMessage): void {
-  if (!ws || ws.readyState !== WebSocket.OPEN) {
-    console.warn('[LiveSync] WebSocket not connected, cannot send message');
-    return;
-  }
-  
-  try {
-    const serialized = JSON.stringify(message);
-    ws.send(serialized);
+    ws.send(JSON.stringify(msg));
+    return true;
   } catch (error) {
     console.error('[LiveSync] Error sending message:', error);
+    return false;
   }
 }
 
-/**
- * Send playback state update to sync server
- */
-export function sendPlaybackState(
-  state: PlaybackReportState,
-  track: Child | null,
-  positionMs: number,
-  playbackRate: number
-): void {
-  const syncState = liveSyncStore.getState();
-  
-  if (!syncState.enabled || !syncState.sessionId) return;
-  
-  const message: PlaybackStateMessage = {
-    type: 'playbackState',
-    sessionId: syncState.sessionId,
-    clientId: syncState.clientId,
-    state,
-    trackId: track?.id || null,
-    positionMs,
-    playbackRate,
-    timestamp: Date.now(),
-  };
-  
-  sendMessage(message);
+/** Takeover anfragen. resume=true = Session nahtlos übernehmen (v1.1). */
+export function requestTakeover(options?: { resume?: boolean }): void {
+  send({ type: 'takeover_request', epoch, resume: options?.resume === true });
 }
 
 /**
- * Send queue update to sync server
+ * Fernbefehl an den Owner weiterleiten lassen (PROTOCOL.md: command wird vom
+ * Relay an den Owner gereicht, nicht selbst ausgeführt).
  */
-export function sendQueueUpdate(
-  queue: Child[],
-  currentIndex: number,
-  positionMs: number
-): void {
-  const syncState = liveSyncStore.getState();
-  
-  if (!syncState.enabled || !syncState.sessionId) return;
-  
-  const message: QueueUpdateMessage = {
-    type: 'queueUpdate',
-    sessionId: syncState.sessionId,
-    clientId: syncState.clientId,
-    queue: queue.map(track => track.id),
-    currentIndex,
-    positionMs,
-    timestamp: Date.now(),
-  };
-  
-  sendMessage(message);
+export function sendCommand(action: 'next' | 'pause' | 'play' | 'previous' | 'seek', value?: number): void {
+  send({ type: 'command', action, value });
 }
 
 /**
- * Create a new sync session
+ * Nahtloser Takeover (PROTOCOL.md v1.1): die grantete Queue per trackId vom
+ * eigenen Server laden, an queueIndex/position einsteigen und bei isPlaying
+ * weiterplayen. Metadaten holt sich jedes Gerät selbst — das Relay
+ * transportiert nur IDs.
  */
-export function createSession(): string {
-  const clientId = generateClientId();
-  const sessionId = generateSessionId();
-  
-  liveSyncStore.getState().setSession(sessionId, clientId, true);
-  
-  // Send create session message
-  const message: SessionMessage = {
-    type: 'session',
-    action: 'create',
-    sessionId,
-    hostClientId: clientId,
-    participantClientIds: [clientId],
-    timestamp: Date.now(),
-  };
-  
-  sendMessage(message);
-  
-  return sessionId;
-}
-
-/**
- * Join an existing sync session
- */
-export function joinSession(sessionId: string): void {
-  const clientId = generateClientId();
-  
-  liveSyncStore.getState().setSession(sessionId, clientId, false);
-  
-  // Send join session message
-  const message: SessionMessage = {
-    type: 'session',
-    action: 'join',
-    sessionId,
-    hostClientId: clientId,
-    participantClientIds: [clientId],
-    timestamp: Date.now(),
-  };
-  
-  sendMessage(message);
-  
-  // Start WebSocket connection
-  connect();
-}
-
-/**
- * Leave the current sync session
- */
-export function leaveSession(): void {
-  const state = liveSyncStore.getState();
-  
-  if (!state.sessionId) return;
-  
-  const message: SessionMessage = {
-    type: 'session',
-    action: 'leave',
-    sessionId: state.sessionId,
-    clientId: state.clientId,
-    timestamp: Date.now(),
-  };
-  
-  sendMessage(message);
-  disconnect();
-  liveSyncStore.getState().clearSession();
-}
-
-/**
- * End the current sync session (host only)
- */
-export function endSession(): void {
-  const state = liveSyncStore.getState();
-  
-  if (!state.sessionId || !state.isHost) return;
-  
-  const message: SessionMessage = {
-    type: 'session',
-    action: 'end',
-    sessionId: state.sessionId,
-    clientId: state.clientId,
-    timestamp: Date.now(),
-  };
-  
-  sendMessage(message);
-  disconnect();
-  liveSyncStore.getState().clearSession();
-}
-
-/**
- * Generate a unique session ID
- */
-export function generateSessionId(): string {
-  const chars = 'abcdefghijklmnopqrstuvwxyz0123456789';
-  let result = '';
-  for (let i = 0; i < 8; i++) {
-    result += chars.charAt(Math.floor(Math.random() * chars.length));
-  }
-  return result;
-}
-
-/**
- * Connect to the sync server WebSocket
- */
-export function connect(): void {
-  const syncState = liveSyncStore.getState();
-  const settingsState = playbackSettingsStore.getState();
-  
-  // Don't connect if not enabled or no session
-  if (!syncState.enabled || !syncState.sessionId) {
-    disconnect();
+async function resumeRemoteSession(msg: {
+  trackId: string | null;
+  positionMs: number;
+  positionServerTs: number;
+  isPlaying: boolean;
+  queue: string[] | null;
+  queueIndex: number | null;
+}): Promise<void> {
+  if (!playerControls) return;
+  const api = getApi();
+  if (!api) {
+    console.warn('[LiveSync] resume-takeover skipped: no API (offline?)');
     return;
   }
-  
-  // Get the sync server URL
+
+  const trackIds = Array.isArray(msg.queue) && msg.queue.length > 0
+    ? msg.queue
+    : msg.trackId
+      ? [msg.trackId]
+      : [];
+  if (trackIds.length === 0) return;
+
+  // Position um die Ladezeit extrapoliert, damit die Wiedergabe nicht um die
+  // Fetch-Dauer zurückspringt.
+  const positionSec =
+    Math.max(
+      0,
+      msg.positionMs + (msg.isPlaying ? Date.now() - msg.positionServerTs : 0),
+    ) / 1000;
+
+  const children: Child[] = [];
+  const uniqueIds = [...new Set(trackIds)];
+  const CHUNK_SIZE = 8;
+  for (let i = 0; i < uniqueIds.length; i += CHUNK_SIZE) {
+    const chunk = uniqueIds.slice(i, i + CHUNK_SIZE);
+    const results = await Promise.allSettled(
+      chunk.map(async (id) => {
+        const response = await api.getSong({ id });
+        return response.status === 'ok' ? response.song : null;
+      }),
+    );
+    for (const result of results) {
+      if (result.status === 'fulfilled' && result.value) children.push(result.value);
+    }
+  }
+  if (children.length === 0) {
+    console.warn('[LiveSync] resume-takeover failed: songs not found');
+    return;
+  }
+
+  // Index gegen gescheiterte Single-Fetches absichern: bevorzugt die Position
+  // des bekannten trackId in der geladenen Queue.
+  let index = 0;
+  if (typeof msg.queueIndex === 'number' && msg.queueIndex >= 0 && msg.queueIndex < children.length) {
+    index = msg.queueIndex;
+  }
+  if (msg.trackId) {
+    const trackIndex = children.findIndex((child) => child.id === msg.trackId);
+    if (trackIndex !== -1) index = trackIndex;
+  }
+
+  suppressAutoTakeover();
+  const restored = await playerControls.restoreServerQueue(children, index, positionSec);
+  if (restored && msg.isPlaying && playerStore.getState().playbackState !== 'playing') {
+    suppressAutoTakeover();
+    await playerControls.togglePlayPause();
+  }
+}
+
+/**
+ * command_forward: Befehl eines Betrachters ausführen (nur als Owner).
+ * Remote-Aktionen dürfen keinen impliziten Takeover nach sich ziehen.
+ */
+function handleCommandForward(action: string, value?: unknown): void {
+  if (!isOwner || !playerControls) return;
+  suppressAutoTakeover();
+  const { playbackState } = playerStore.getState();
+  switch (action) {
+    case 'play':
+      if (playbackState !== 'playing') {
+        fireAndForget(playerControls!.togglePlayPause(), 'livesync-command-play');
+      }
+      break;
+    case 'pause':
+      if (playbackState === 'playing') {
+        fireAndForget(playerControls!.togglePlayPause(), 'livesync-command-pause');
+      }
+      break;
+    case 'seek':
+      if (typeof value === 'number') {
+        fireAndForget(playerControls!.seekTo(value / 1000), 'livesync-command-seek');
+      }
+      break;
+    case 'next':
+      fireAndForget(playerControls!.skipToNext(), 'livesync-command-next');
+      break;
+    case 'previous':
+      fireAndForget(playerControls!.skipToPrevious(), 'livesync-command-previous');
+      break;
+    default:
+      console.warn('[LiveSync] Unknown command action:', action);
+  }
+}
+
+/**
+ * Lokales Play während ein anderes Gerät Owner ist = impliziter
+ * Takeover-Wunsch (wie Spotify Connect). Gilt auch nach welcome-Resync
+ * (Play wurde gedrückt, während die Verbindung tot war).
+ */
+function maybeRequestImplicitTakeover(): void {
+  if (isOwner) return;
+  if (Date.now() < suppressAutoTakeoverUntil) return;
+  if (liveSyncStore.getState().connected) requestTakeover();
+}
+
+function handleMessage(raw: string): void {
+  let msg: any;
+  try {
+    msg = JSON.parse(raw);
+  } catch {
+    console.error('[LiveSync] Error parsing message');
+    return;
+  }
+
+  switch (msg.type) {
+    case 'welcome':
+    case 'state':
+      if (msg.type === 'welcome') {
+        applyGroupState(msg.group as LiveSyncGroupState);
+        // Wiederaufnahme nach stummem Socket-Tod: Play wurde gedrückt, während
+        // die Verbindung tot war — Takeover jetzt nachholen.
+        if (playerStore.getState().playbackState === 'playing') {
+          maybeRequestImplicitTakeover();
+        }
+      } else {
+        applyStateMessage(msg);
+      }
+      break;
+    case 'takeover_granted': {
+      epoch = msg.epoch;
+      const wasOwner = isOwner;
+      const grantedToSelf = msg.activeDeviceId === deviceIdentityStore.getState().deviceId;
+      setOwnerState(grantedToSelf);
+
+      if (!grantedToSelf && wasOwner) {
+        // Ein anderes Gerät hat übernommen — sofort stoppen, kein doppeltes Audio.
+        if (playerControls) {
+          suppressAutoTakeover();
+          fireAndForget(
+            (async () => {
+              if (playerStore.getState().playbackState === 'playing') {
+                await playerControls!.togglePlayPause();
+              }
+            })(),
+            'livesync-takeover-pause',
+          );
+        }
+      } else if (grantedToSelf && msg.resume) {
+        // Wir haben mit resume angefragt: Session an Position laden und weiterspielen.
+        fireAndForget(resumeRemoteSession(msg), 'livesync-resume');
+      }
+      break;
+    }
+    case 'takeover_rejected':
+      epoch = msg.epoch;
+      break;
+    case 'command_forward':
+      handleCommandForward(msg.action, msg.value);
+      break;
+    case 'stale':
+      setOwnerState(false);
+      break;
+    case 'pong':
+      lastPongTime = Date.now();
+      break;
+    case 'error':
+      console.warn('[LiveSync] Server error:', msg.message);
+      if (typeof msg.message === 'string' && msg.message.includes('duplicate device id')) {
+        // PROTOCOL.md v1.1: eine neuere Verbindung hat unsere deviceId
+        // übernommen. Nicht automatisch neu verbinden — das würde die andere
+        // Verbindung kicken und einen Endlos-Pingpong erzeugen.
+        blockedByDuplicateDeviceId = true;
+        disconnect();
+      }
+      break;
+    default:
+      console.warn('[LiveSync] Unknown message type:', msg.type);
+  }
+}
+
+/** Owner-Heartbeat: Zustand + Queue (nur wenn sie sich geändert hat). */
+function sendHeartbeat(): void {
+  const { currentTrack, currentTrackIndex, playbackState, position, queue } = playerStore.getState();
+  const heartbeat: Record<string, unknown> = {
+    type: 'heartbeat',
+    epoch,
+    trackId: currentTrack?.id ?? null,
+    positionMs: Math.max(0, Math.round(position * 1000)),
+    isPlaying: playbackState === 'playing',
+  };
+
+  const queueKey = JSON.stringify([queue.map((child) => child.id), currentTrackIndex]);
+  if (queueKey !== lastSentQueueKey) {
+    heartbeat.queue = queue.map((child) => child.id);
+    heartbeat.queueIndex = currentTrackIndex;
+    lastSentQueueKey = queueKey;
+  }
+  send(heartbeat);
+}
+
+function startTimers(): void {
+  stopTimers();
+  lastPongTime = Date.now();
+  heartbeatTimer = setInterval(() => {
+    if (isOwner) sendHeartbeat();
+  }, HEARTBEAT_INTERVAL_MS);
+  pingTimer = setInterval(() => {
+    send({ type: 'ping' });
+    if (Date.now() - lastPongTime > PONG_TIMEOUT_MS) {
+      console.warn('[LiveSync] No pong received, reconnecting...');
+      disconnect();
+      scheduleReconnect();
+    }
+  }, PING_INTERVAL_MS);
+}
+
+function stopTimers(): void {
+  if (heartbeatTimer) {
+    clearInterval(heartbeatTimer);
+    heartbeatTimer = null;
+  }
+  if (pingTimer) {
+    clearInterval(pingTimer);
+    pingTimer = null;
+  }
+}
+
+/**
+ * Impliziten Takeover auf lokalem Play beobachten. Als zustandsloser
+ * Store-Watcher (nicht pro Verbindung) registriert.
+ */
+function ensurePlayerWatcher(): void {
+  if (playerWatcherUnsubscribe) return;
+  playerWatcherUnsubscribe = playerStore.subscribe((state, prev) => {
+    if (state.playbackState === 'playing' && prev.playbackState !== 'playing') {
+      maybeRequestImplicitTakeover();
+    }
+  });
+}
+
+/**
+ * Steuerfunktionen des Players registrieren. Wird von playerService beim
+ * initPlayer() aufgerufen (Import-Richtung nur playerService → hier).
+ */
+export function registerPlayerControls(controls: LiveSyncPlayerControls): void {
+  playerControls = controls;
+}
+
+/**
+ * Verbindung zum Relay aufbauen. Stiller No-op, wenn Live-Sync aus ist oder
+ * kein Login vorliegt.
+ */
+export async function connect(): Promise<void> {
+  if (!liveSyncStore.getState().enabled) return;
+  if (blockedByDuplicateDeviceId) return;
   const wsUrl = getSyncServerUrl();
-  if (!wsUrl) {
-    console.error('[LiveSync] No server URL configured');
+  const credential = await buildCredential();
+  if (!wsUrl || !credential) {
+    // Noch nicht eingeloggt oder Store noch nicht rehydriert (kalter Start) —
+    // über den Reconnect-Backoff später erneut versuchen.
+    scheduleReconnect();
     return;
   }
-  
-  // Reset reconnect attempt counter
+  if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) return;
+
+  const { deviceId, deviceLabel } = deviceIdentityStore.getState();
   reconnectAttempt = 0;
-  
+
   try {
     console.log('[LiveSync] Connecting to:', wsUrl);
     ws = new WebSocket(wsUrl);
-    
+
     ws.onopen = () => {
-      console.log('[LiveSync] Connected to sync server');
-      reconnectAttempt = 0;
+      console.log('[LiveSync] Connected to relay');
       liveSyncStore.getState().setConnected(true);
-      
-      // Register with the server
-      sendMessage({
-        type: 'register',
-        sessionId: syncState.sessionId,
-        clientId: syncState.clientId,
-        userName: settingsState.username || 'Unknown',
-        timestamp: Date.now(),
+      lastSentQueueKey = null;
+      send({
+        type: 'hello',
+        credential,
+        deviceId,
+        deviceName: deviceLabel,
       });
-      
-      // Start ping timer
-      startPing();
+      startTimers();
     };
-    
-    ws.onmessage = handleMessage;
-    
+
+    ws.onmessage = (event) => handleMessage(event.data as string);
     ws.onclose = () => {
-      console.log('[LiveSync] Disconnected from sync server');
+      console.log('[LiveSync] Disconnected from relay');
       liveSyncStore.getState().setConnected(false);
-      stopPing();
+      stopTimers();
+      ws = null;
       scheduleReconnect();
     };
-    
     ws.onerror = (error) => {
       console.error('[LiveSync] WebSocket error:', error);
       liveSyncStore.getState().setConnected(false);
@@ -465,43 +484,34 @@ export function connect(): void {
   }
 }
 
-/**
- * Disconnect from the sync server
- */
+/** Verbindung trennen und Neuverbindung stoppen. */
 export function disconnect(): void {
-  // Clear timers
   stopReconnect();
-  stopPing();
-  
-  // Close WebSocket
+  stopTimers();
   if (ws) {
+    ws.onclose = null;
     ws.close();
     ws = null;
   }
-  
   liveSyncStore.getState().setConnected(false);
-  console.log('[LiveSync] Disconnected');
 }
 
-/**
- * Schedule a reconnection attempt
- */
 function scheduleReconnect(): void {
   stopReconnect();
-  
+  if (blockedByDuplicateDeviceId) return;
+  if (!liveSyncStore.getState().enabled) return;
+
   const delay = Math.min(
     RECONNECT_DELAYS[Math.min(reconnectAttempt, RECONNECT_DELAYS.length - 1)],
-    MAX_RECONNECT_DELAY
+    MAX_RECONNECT_DELAY,
   );
   reconnectAttempt++;
-  
   console.log(`[LiveSync] Reconnecting in ${delay}ms (attempt ${reconnectAttempt})`);
-  reconnectTimer = setTimeout(connect, delay);
+  reconnectTimer = setTimeout(() => {
+    void connect();
+  }, delay);
 }
 
-/**
- * Stop reconnection attempts
- */
 function stopReconnect(): void {
   if (reconnectTimer) {
     clearTimeout(reconnectTimer);
@@ -509,82 +519,39 @@ function stopReconnect(): void {
   }
 }
 
-/**
- * Start sending ping messages
- */
-function startPing(): void {
-  stopPing();
-  lastPingTime = Date.now();
-  lastPongTime = Date.now();
-  
-  // Send ping every 30 seconds
-  pingTimer = setInterval(() => {
-    lastPingTime = Date.now();
-    sendMessage({ type: 'ping', timestamp: Date.now() });
-    
-    // If no pong received for 60 seconds, consider connection dead
-    if (Date.now() - lastPongTime > 60000) {
-      console.warn('[LiveSync] No pong received, reconnecting...');
-      disconnect();
-      connect();
-    }
-  }, 30000);
-}
-
-/**
- * Stop sending ping messages
- */
-function stopPing(): void {
-  if (pingTimer) {
-    clearInterval(pingTimer);
-    pingTimer = null;
-  }
-}
-
-/**
- * Toggle live sync on/off
- */
+/** Live-Sync ein-/ausschalten. */
 export function toggleLiveSync(enabled: boolean): void {
-  const state = liveSyncStore.getState();
-  
-  if (enabled && !state.enabled) {
-    // Enable live sync
-    liveSyncStore.getState().setEnabled(true);
-    connect();
-  } else if (!enabled && state.enabled) {
-    // Disable live sync
+  liveSyncStore.getState().setEnabled(enabled);
+  if (enabled) {
+    blockedByDuplicateDeviceId = false;
+    ensurePlayerWatcher();
+    void connect();
+  } else {
+    setOwnerState(false);
     disconnect();
-    liveSyncStore.getState().setEnabled(false);
   }
 }
 
-/**
- * Check if WebSocket is connected
- */
+/** Zum Prüfen in Tests/UI: Socket offen? */
 export function isConnected(): boolean {
   return ws?.readyState === WebSocket.OPEN;
 }
 
-/**
- * Get current session info
- */
-export function getSessionInfo() {
-  return liveSyncStore.getState();
-}
-
-/**
- * Initialize live sync service
- */
+/** Service initialisieren (vom Bootstrap beim App-Start aufgerufen). */
 export function initLiveSyncService(): void {
-  // Set up event listeners for player state changes
-  // This will be connected in playerService.ts
-  console.log('[LiveSync] Service initialized');
+  ensurePlayerWatcher();
+  if (liveSyncStore.getState().enabled) {
+    void connect();
+  }
 }
 
-/**
- * Cleanup live sync service
- */
+/** Aufräumen (App-Ende/Tests). */
 export function cleanupLiveSyncService(): void {
   disconnect();
+  if (playerWatcherUnsubscribe) {
+    playerWatcherUnsubscribe();
+    playerWatcherUnsubscribe = null;
+  }
+  setOwnerState(false);
   console.log('[LiveSync] Service cleaned up');
 }

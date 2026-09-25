@@ -1,334 +1,376 @@
 /**
- * Tests für LiveSyncService
+ * Tests für LiveSyncService (PROTOCOL.md v1.1)
  *
- * Testet die WebSocket-Client-Funktionalität für Live Sync
+ * Testet: hello mit Credential, welcome/state-Anwendung, Owner-Heartbeat mit
+ * Queue-Passthrough, impliziten Takeover, nahtlosen Resume-Takeover,
+ * command_forward und das Stoppen nach Duplikat-Kick.
  */
 
-import {
-  connect,
-  disconnect,
-  sendMessage,
-  isConnected,
-  createSession,
-  joinSession,
-  leaveSession,
-  endSession,
-  generateSessionId,
-  toggleLiveSync,
-  getSessionInfo,
-} from '../liveSyncService';
-import { liveSyncStore } from '../../store/liveSyncStore';
+import type { LiveSyncGroupState } from '../../store/liveSyncStore';
 
-// Mock WebSocket
+// --- Mocks an den Modulgrenzen (hoeisted) ---
+
+const mockAuthState = {
+  isLoggedIn: true,
+  serverUrl: 'https://music.lenkenhoff.de',
+  username: 'andi',
+  password: 'geheim',
+  legacyAuth: false,
+};
+const mockIdentityState = { deviceId: 'device-uuid-1', deviceLabel: 'Pixel 8' };
+const mockPlayerState = {
+  currentTrack: { id: 'track-42' } as any,
+  currentTrackIndex: 0,
+  playbackState: 'playing',
+  position: 12.5,
+  queue: [{ id: 'track-42' }, { id: 'track-43' }] as any[],
+};
+const mockLiveSyncState = {
+  enabled: true,
+  connected: false,
+  isOwner: false,
+  group: null as LiveSyncGroupState | null,
+  setEnabled: jest.fn((v: boolean) => {
+    mockLiveSyncState.enabled = v;
+  }),
+  setConnected: jest.fn((v: boolean) => {
+    mockLiveSyncState.connected = v;
+  }),
+  setOwner: jest.fn((v: boolean) => {
+    mockLiveSyncState.isOwner = v;
+  }),
+  setGroup: jest.fn((g: LiveSyncGroupState) => {
+    mockLiveSyncState.group = g;
+  }),
+  reset: jest.fn(() => {}),
+};
+const mockControls = {
+  togglePlayPause: jest.fn(() => Promise.resolve()),
+  skipToNext: jest.fn(() => Promise.resolve()),
+  skipToPrevious: jest.fn(() => Promise.resolve()),
+  seekTo: jest.fn(() => Promise.resolve()),
+  restoreServerQueue: jest.fn(() => Promise.resolve(true)),
+};
+
+jest.mock('expo-crypto', () => ({
+  CryptoDigestAlgorithm: { MD5: 'MD5' },
+  CryptoEncoding: { HEX: 'hex' },
+  getRandomBytesAsync: jest.fn(async () => new Uint8Array([0xaa, 0xbb])),
+  digestStringAsync: jest.fn(async () => 'deadbeef'),
+}));
+
+jest.mock('../../store/authStore', () => ({
+  authStore: { getState: () => mockAuthState },
+}));
+
+jest.mock('../../store/deviceIdentityStore', () => ({
+  deviceIdentityStore: { getState: () => mockIdentityState },
+}));
+
+jest.mock('../../store/playerStore', () => ({
+  playerStore: {
+    getState: () => mockPlayerState,
+    subscribe: jest.fn(),
+  },
+}));
+
+jest.mock('../../store/liveSyncStore', () => ({
+  liveSyncStore: { getState: () => mockLiveSyncState },
+}));
+
+jest.mock('../subsonicService', () => ({
+  getApi: jest.fn(() => null),
+  normalizeServerUrl: (url: string) => url,
+}));
+
+// --- WebSocket-Mock ---
+
 class MockWebSocket {
-  onopen: (() => void) | null = null;
-  onmessage: ((event: MessageEvent) => void) | null = null;
-  onclose: (() => void) | null = null;
-  onerror: ((error: Error) => void) | null = null;
-  readyState: number = WebSocket.CONNECTING;
-  send: jest.Mock = jest.fn();
-  close: jest.Mock = jest.fn();
-
   static CONNECTING = 0;
   static OPEN = 1;
   static CLOSING = 2;
   static CLOSED = 3;
+
+  onopen: (() => void) | null = null;
+  onmessage: ((event: { data: string }) => void) | null = null;
+  onclose: (() => void) | null = null;
+  onerror: ((error: unknown) => void) | null = null;
+  readyState = MockWebSocket.CONNECTING;
+  sent: string[] = [];
+  closed = false;
+
+  send(data: string) {
+    this.sent.push(data);
+  }
+  close() {
+    this.closed = true;
+    this.readyState = MockWebSocket.CLOSED;
+  }
 }
 
-// Mock globale WebSocket
+let mockWs: MockWebSocket;
 const originalWebSocket = global.WebSocket;
+
+// Frische Modul-Instanz pro Test — der Service haelt Zustand in Modul-Variablen.
+let service: typeof import('../liveSyncService');
+
 beforeEach(() => {
-  global.WebSocket = MockWebSocket as any;
-  liveSyncStore.getState().reset();
+  jest.useFakeTimers();
+  jest.resetModules();
+  mockLiveSyncState.enabled = true;
+  mockLiveSyncState.isOwner = false;
+  mockLiveSyncState.group = null;
+  // Cross-Test-Leak verhindern: Tests duerfen den Player-Zustand mutieren.
+  mockPlayerState.playbackState = 'playing';
+  mockPlayerState.currentTrack = { id: 'track-42' } as any;
+  mockPlayerState.currentTrackIndex = 0;
+  mockPlayerState.position = 12.5;
+  mockPlayerState.queue = [{ id: 'track-42' }, { id: 'track-43' }] as any[];
   jest.clearAllMocks();
+
+  mockWs = new MockWebSocket();
+  const mockWsCtor = jest.fn(() => mockWs) as unknown as {
+    CONNECTING: number;
+    OPEN: number;
+    CLOSING: number;
+    CLOSED: number;
+  };
+  mockWsCtor.CONNECTING = MockWebSocket.CONNECTING;
+  mockWsCtor.OPEN = MockWebSocket.OPEN;
+  mockWsCtor.CLOSING = MockWebSocket.CLOSING;
+  mockWsCtor.CLOSED = MockWebSocket.CLOSED;
+  (global.WebSocket as unknown) = mockWsCtor;
+
+  service = require('../liveSyncService');
 });
 
 afterEach(() => {
-  global.WebSocket = originalWebSocket;
+  service.cleanupLiveSyncService();
+  (global.WebSocket as unknown) = originalWebSocket;
+  jest.useRealTimers();
 });
 
-describe('liveSyncService', () => {
-  describe('generateSessionId', () => {
-    it('should generate an 8-character alphanumeric ID', () => {
-      const sessionId = generateSessionId();
-      expect(sessionId).toHaveLength(8);
-      expect(sessionId).toMatch(/^[a-z0-9]+$/);
-    });
+function openSocket() {
+  mockWs.readyState = MockWebSocket.OPEN;
+  mockWs.onopen?.();
+}
 
-    it('should generate unique IDs', () => {
-      const id1 = generateSessionId();
-      const id2 = generateSessionId();
-      expect(id1).not.toBe(id2);
-    });
+function receive(msg: Record<string, unknown>) {
+  mockWs.onmessage?.({ data: JSON.stringify(msg) });
+}
+
+function lastSent(): any {
+  const raw = mockWs.sent[mockWs.sent.length - 1];
+  return raw ? JSON.parse(raw) : null;
+}
+
+describe('liveSyncService (v1.1)', () => {
+  it('baut die WS-URL aus der Server-URL und sendet hello mit credential', async () => {
+    await service.connect();
+    expect(global.WebSocket).toHaveBeenCalledWith('wss://music.lenkenhoff.de/livesync/ws');
+
+    openSocket();
+    const hello = lastSent();
+    expect(hello.type).toBe('hello');
+    expect(hello.deviceId).toBe('device-uuid-1');
+    expect(hello.deviceName).toBe('Pixel 8');
+    // token/salt-Auth (legacyAuth=false)
+    expect(hello.credential).toBe('u=andi&t=deadbeef&s=aabb');
   });
 
-  describe('createSession', () => {
-    it('should create a new session and return the session ID', () => {
-      const sessionId = createSession();
-      
-      expect(sessionId).toHaveLength(8);
-      expect(liveSyncStore.getState().sessionId).toBe(sessionId);
-      expect(liveSyncStore.getState().isHost).toBe(true);
-      expect(liveSyncStore.getState().clientId).toBeTruthy();
-      expect(liveSyncStore.getState().enabled).toBe(true);
-    });
-
-    it('should set the host flag to true', () => {
-      createSession();
-      expect(liveSyncStore.getState().isHost).toBe(true);
-    });
-
-    it('should add the client to participants', () => {
-      createSession();
-      expect(liveSyncStore.getState().participants).toContain(liveSyncStore.getState().clientId);
-    });
+  it('sendet bei legacyAuth den encodierten Passwort-Parameter', async () => {
+    mockAuthState.legacyAuth = true;
+    await service.connect();
+    openSocket();
+    expect(lastSent().credential).toBe(`u=andi&p=enc:${mockAuthState.password
+      .split('')
+      .map((c) => c.charCodeAt(0).toString(16).padStart(2, '0'))
+      .join('')}`);
+    mockAuthState.legacyAuth = false;
   });
 
-  describe('joinSession', () => {
-    it('should join an existing session', () => {
-      const sessionId = 'testsession';
-      joinSession(sessionId);
-      
-      expect(liveSyncStore.getState().sessionId).toBe(sessionId);
-      expect(liveSyncStore.getState().isHost).toBe(false);
-      expect(liveSyncStore.getState().enabled).toBe(true);
+  it('anwendung von welcome: group im Store, owner-erkennung', async () => {
+    await service.connect();
+    openSocket();
+
+    receive({
+      type: 'welcome',
+      group: {
+        activeDeviceId: 'device-uuid-1',
+        epoch: 3,
+        trackId: 'track-42',
+        positionMs: 5000,
+        positionServerTs: Date.now(),
+        isPlaying: true,
+        queue: ['track-42'],
+        queueIndex: 0,
+        devices: [{ deviceId: 'device-uuid-1', deviceName: 'Pixel 8', lastSeen: Date.now() }],
+      },
     });
 
-    it('should set the host flag to false', () => {
-      joinSession('testsession');
-      expect(liveSyncStore.getState().isHost).toBe(false);
-    });
+    expect(mockLiveSyncState.setGroup).toHaveBeenCalled();
+    expect(mockLiveSyncState.setOwner).toHaveBeenCalledWith(true);
   });
 
-  describe('leaveSession', () => {
-    it('should clear the session and disconnect', () => {
-      createSession();
-      leaveSession();
-      
-      expect(liveSyncStore.getState().sessionId).toBeNull();
-      expect(liveSyncStore.getState().clientId).toBeNull();
-      expect(liveSyncStore.getState().isHost).toBe(false);
+  it('heartbeat nur als owner, queue nur bei aenderung (passthrough)', async () => {
+    await service.connect();
+    openSocket();
+
+    // Owner werden
+    receive({
+      type: 'welcome',
+      group: {
+        activeDeviceId: 'device-uuid-1',
+        epoch: 1,
+        trackId: null,
+        positionMs: 0,
+        positionServerTs: Date.now(),
+        isPlaying: false,
+        queue: null,
+        queueIndex: null,
+        devices: [],
+      },
     });
 
-    it('should do nothing if no session exists', () => {
-      liveSyncStore.getState().setSession('test', 'client', true);
-      liveSyncStore.getState().clearSession();
-      
-      const mockClose = jest.fn();
-      (global.WebSocket as any).prototype.close = mockClose;
-      
-      leaveSession();
-      
-      expect(mockClose).not.toHaveBeenCalled();
-    });
+    jest.advanceTimersByTime(3000);
+    const first = mockWs.sent.map((raw) => JSON.parse(raw)).filter((m) => m.type === 'heartbeat');
+    expect(first).toHaveLength(1);
+    expect(first[0].epoch).toBe(1);
+    expect(first[0].trackId).toBe('track-42');
+    expect(first[0].positionMs).toBe(12500);
+    expect(first[0].isPlaying).toBe(true);
+    expect(first[0].queue).toEqual(['track-42', 'track-43']);
+    expect(first[0].queueIndex).toBe(0);
+
+    // Unveraenderte Queue -> Feld bleibt beim naechsten Heartbeat aus
+    jest.advanceTimersByTime(3000);
+    const second = mockWs.sent.map((raw) => JSON.parse(raw)).filter((m) => m.type === 'heartbeat');
+    expect(second).toHaveLength(2);
+    expect(second[1].queue).toBeUndefined();
   });
 
-  describe('endSession', () => {
-    it('should end the session if user is host', () => {
-      createSession();
-      const mockClose = jest.fn();
-      (global.WebSocket as any).prototype.close = mockClose;
-      
-      endSession();
-      
-      expect(liveSyncStore.getState().sessionId).toBeNull();
-      expect(liveSyncStore.getState().isHost).toBe(false);
-    });
+  it('impliziter takeover bei lokal abgespielter wiedergabe (nicht-owner)', async () => {
+    await service.connect();
+    openSocket();
+    service.initLiveSyncService(); // watcher starten; connect() sieht offenes Socket
 
-    it('should do nothing if user is not host', () => {
-      joinSession('testsession');
-      const mockClose = jest.fn();
-      (global.WebSocket as any).prototype.close = mockClose;
-      
-      endSession();
-      
-      expect(liveSyncStore.getState().sessionId).toBe('testsession');
+    // Kein lokales Play beim welcome -> kein Resync-Takeover
+    mockPlayerState.playbackState = 'paused';
+    receive({
+      type: 'welcome',
+      group: {
+        activeDeviceId: 'anderes-geraet',
+        epoch: 2,
+        trackId: 'x',
+        positionMs: 0,
+        positionServerTs: Date.now(),
+        isPlaying: false,
+        queue: null,
+        queueIndex: null,
+        devices: [],
+      },
     });
+    expect(mockWs.sent.some((raw) => raw.includes('takeover_request'))).toBe(false);
+
+    // Store-Watcher feuert auf playing-uebergang
+    const subscribe = require('../../store/playerStore').playerStore.subscribe as jest.Mock;
+    expect(subscribe).toHaveBeenCalled();
+    const listener = subscribe.mock.calls[0][0];
+    listener({ playbackState: 'playing' }, { playbackState: 'paused' });
+
+    const takeover = mockWs.sent.map((raw) => JSON.parse(raw)).find((m) => m.type === 'takeover_request');
+    expect(takeover).toBeDefined();
+    expect(takeover.epoch).toBe(2);
+    expect(takeover.resume).toBe(false);
   });
 
-  describe('toggleLiveSync', () => {
-    it('should enable live sync and connect', () => {
-      toggleLiveSync(true);
-      
-      expect(liveSyncStore.getState().enabled).toBe(true);
+  it('takeover_granted an anderes geraet pausiert lokale wiedergabe', async () => {
+    service.registerPlayerControls(mockControls);
+    await service.connect();
+    openSocket();
+
+    receive({
+      type: 'welcome',
+      group: {
+        activeDeviceId: 'device-uuid-1',
+        epoch: 1,
+        trackId: 'x',
+        positionMs: 0,
+        positionServerTs: Date.now(),
+        isPlaying: true,
+        queue: null,
+        queueIndex: null,
+        devices: [],
+      },
+    });
+    expect(mockLiveSyncState.setOwner).toHaveBeenCalledWith(true);
+
+    receive({
+      type: 'takeover_granted',
+      epoch: 2,
+      activeDeviceId: 'anderes-geraet',
+      trackId: 'x',
+      positionMs: 1000,
+      positionServerTs: Date.now(),
+      isPlaying: true,
+      queue: null,
+      queueIndex: null,
+      resume: false,
     });
 
-    it('should disable live sync and disconnect', () => {
-      createSession();
-      toggleLiveSync(true);
-      
-      const mockClose = jest.fn();
-      (global.WebSocket as any).prototype.close = mockClose;
-      
-      toggleLiveSync(false);
-      
-      expect(liveSyncStore.getState().enabled).toBe(false);
-    });
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(mockLiveSyncState.setOwner).toHaveBeenCalledWith(false);
+    expect(mockControls.togglePlayPause).toHaveBeenCalled();
   });
 
-  describe('sendMessage', () => {
-    it('should send a message if WebSocket is connected', () => {
-      const mockSend = jest.fn();
-      const mockWs = new MockWebSocket();
-      mockWs.readyState = WebSocket.OPEN;
-      mockWs.send = mockSend;
-      
-      (global as any).ws = mockWs;
-      
-      sendMessage({ type: 'test', timestamp: Date.now() });
-      
-      expect(mockSend).toHaveBeenCalled();
+  it('command_forward wird als owner an die player-controls gemappt', async () => {
+    service.registerPlayerControls(mockControls);
+    await service.connect();
+    openSocket();
+    receive({
+      type: 'welcome',
+      group: {
+        activeDeviceId: 'device-uuid-1',
+        epoch: 1,
+        trackId: 'x',
+        positionMs: 0,
+        positionServerTs: Date.now(),
+        isPlaying: false,
+        queue: null,
+        queueIndex: null,
+        devices: [],
+      },
     });
 
-    it('should not send a message if WebSocket is not connected', () => {
-      const mockSend = jest.fn();
-      const mockWs = new MockWebSocket();
-      mockWs.readyState = WebSocket.CLOSED;
-      mockWs.send = mockSend;
-      
-      (global as any).ws = mockWs;
-      
-      sendMessage({ type: 'test', timestamp: Date.now() });
-      
-      expect(mockSend).not.toHaveBeenCalled();
-    });
+    receive({ type: 'command_forward', action: 'next' });
+    receive({ type: 'command_forward', action: 'seek', value: 65000 });
+    receive({ type: 'command_forward', action: 'pause' }); // playing -> toggle
 
-    it('should not send a message if WebSocket is null', () => {
-      const mockSend = jest.fn();
-      (global as any).ws = null;
-      
-      sendMessage({ type: 'test', timestamp: Date.now() });
-      
-      expect(mockSend).not.toHaveBeenCalled();
-    });
+    expect(mockControls.skipToNext).toHaveBeenCalledTimes(1);
+    expect(mockControls.seekTo).toHaveBeenCalledWith(65);
+    expect(mockControls.togglePlayPause).toHaveBeenCalledTimes(1);
   });
 
-  describe('isConnected', () => {
-    it('should return true if WebSocket is open', () => {
-      const mockWs = new MockWebSocket();
-      mockWs.readyState = WebSocket.OPEN;
-      (global as any).ws = mockWs;
-      
-      expect(isConnected()).toBe(true);
-    });
+  it('duplikat-kick trennt und verhindert automatische neuverbindung', async () => {
+    await service.connect();
+    openSocket();
 
-    it('should return false if WebSocket is not open', () => {
-      const mockWs = new MockWebSocket();
-      mockWs.readyState = WebSocket.CLOSED;
-      (global as any).ws = mockWs;
-      
-      expect(isConnected()).toBe(false);
-    });
+    receive({ type: 'error', message: 'duplicate device id' });
+    expect(mockWs.closed).toBe(true);
+    expect(mockLiveSyncState.setConnected).toHaveBeenCalledWith(false);
 
-    it('should return false if WebSocket is null', () => {
-      (global as any).ws = null;
-      
-      expect(isConnected()).toBe(false);
-    });
+    // Kein Reconnect-Timer: Zeit verstreichen lassen, nichts passieren lassen
+    jest.advanceTimersByTime(120000);
+    expect(global.WebSocket).toHaveBeenCalledTimes(1);
   });
 
-  describe('getSessionInfo', () => {
-    it('should return the current session info', () => {
-      createSession();
-      const sessionId = liveSyncStore.getState().sessionId;
-      const clientId = liveSyncStore.getState().clientId;
-      
-      const info = getSessionInfo();
-      
-      expect(info.sessionId).toBe(sessionId);
-      expect(info.clientId).toBe(clientId);
-      expect(info.isHost).toBe(true);
-      expect(info.enabled).toBe(true);
-    });
-  });
-});
-
-describe('LiveSyncStore', () => {
-  beforeEach(() => {
-    liveSyncStore.getState().reset();
-  });
-
-  describe('setEnabled', () => {
-    it('should set enabled state', () => {
-      const { setEnabled } = liveSyncStore.getState();
-      setEnabled(true);
-      expect(liveSyncStore.getState().enabled).toBe(true);
-      
-      setEnabled(false);
-      expect(liveSyncStore.getState().enabled).toBe(false);
-    });
-
-    it('should clear session when disabled', () => {
-      const { setSession, setEnabled } = liveSyncStore.getState();
-      setSession('test', 'client', true);
-      setEnabled(false);
-      
-      expect(liveSyncStore.getState().sessionId).toBeNull();
-      expect(liveSyncStore.getState().clientId).toBeNull();
-    });
-  });
-
-  describe('setSession', () => {
-    it('should set session info', () => {
-      const { setSession } = liveSyncStore.getState();
-      setSession('session123', 'client456', true);
-      
-      expect(liveSyncStore.getState().sessionId).toBe('session123');
-      expect(liveSyncStore.getState().clientId).toBe('client456');
-      expect(liveSyncStore.getState().isHost).toBe(true);
-      expect(liveSyncStore.getState().participants).toContain('client456');
-    });
-  });
-
-  describe('clearSession', () => {
-    it('should clear all session data', () => {
-      const { setSession, clearSession } = liveSyncStore.getState();
-      setSession('session123', 'client456', true);
-      
-      clearSession();
-      
-      expect(liveSyncStore.getState().sessionId).toBeNull();
-      expect(liveSyncStore.getState().clientId).toBeNull();
-      expect(liveSyncStore.getState().isHost).toBe(false);
-      expect(liveSyncStore.getState().participants).toHaveLength(0);
-    });
-  });
-
-  describe('setParticipants', () => {
-    it('should set the list of participants', () => {
-      const { setParticipants } = liveSyncStore.getState();
-      setParticipants(['client1', 'client2', 'client3']);
-      
-      expect(liveSyncStore.getState().participants).toEqual(['client1', 'client2', 'client3']);
-    });
-  });
-
-  describe('addParticipant', () => {
-    it('should add a participant to the list', () => {
-      const { addParticipant } = liveSyncStore.getState();
-      addParticipant('client1');
-      addParticipant('client2');
-      
-      expect(liveSyncStore.getState().participants).toContain('client1');
-      expect(liveSyncStore.getState().participants).toContain('client2');
-    });
-
-    it('should not add duplicate participants', () => {
-      const { addParticipant } = liveSyncStore.getState();
-      addParticipant('client1');
-      addParticipant('client1');
-      
-      expect(liveSyncStore.getState().participants).toHaveLength(1);
-    });
-  });
-
-  describe('removeParticipant', () => {
-    it('should remove a participant from the list', () => {
-      const { setParticipants, removeParticipant } = liveSyncStore.getState();
-      setParticipants(['client1', 'client2', 'client3']);
-      removeParticipant('client2');
-      
-      expect(liveSyncStore.getState().participants).toEqual(['client1', 'client3']);
-    });
+  it('requestTakeover mit resume schickt das flag mit', async () => {
+    await service.connect();
+    openSocket();
+    service.requestTakeover({ resume: true });
+    const takeover = lastSent();
+    expect(takeover.type).toBe('takeover_request');
+    expect(takeover.resume).toBe(true);
   });
 });

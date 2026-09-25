@@ -1022,5 +1022,19 @@
   "backupBookmarkCount_one": "{{count}} bookmark",
   "backupBookmarkCount_few": "{{count}} bookmarks",
   "backupBookmarkCount_many": "{{count}} bookmarks",
-  "backupBookmarkCount_other": "{{count}} bookmarks"
+  "backupBookmarkCount_other": "{{count}} bookmarks",
+  "liveSync": "Live Sync",
+  "liveSyncTitle": "Live Sync",
+  "liveSyncEnable": "Live Sync aktivieren",
+  "liveSyncEnableDescription": "Wiedergabe in Echtzeit mit anderen Ger\u00e4ten deines Kontos synchronisieren",
+  "liveSyncConnected": "Verbunden",
+  "liveSyncDisconnected": "Getrennt",
+  "liveSyncActiveDevice": "Spielt auf",
+  "liveSyncThisDevice": "Diesem Ger\u00e4t",
+  "liveSyncNoActiveDevice": "Kein Ger\u00e4t spielt",
+  "liveSyncDevices": "Ger\u00e4te",
+  "liveSyncNoDevices": "Keine anderen Ger\u00e4te verbunden",
+  "liveSyncTakeOver": "\u00dcbernehmen & abspielen",
+  "liveSyncPause": "Pause",
+  "liveSyncNext": "N\u00e4chster Titel"
 }

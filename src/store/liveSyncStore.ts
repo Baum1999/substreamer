@@ -1,248 +1,77 @@
 /**
- * Live Sync Store - Zustand für Echtzeit-Synchronisation
+ * Live Sync Store - Zustand für die Echtzeit-Synchronisation (PROTOCOL.md v1.1)
  *
  * Verwaltet:
- * - Session-Informationen (ID, Client-ID, Host-Status)
- * - Verbindungstatus zum Sync-Server
- * - Teilnehmerliste
- * - Remote-Playback-Zustand anderer Clients
- * - Remote-Queue-Zustand
+ * - enabled (persistiert): Live-Sync global ein/aus
+ * - connected: WebSocket-Verbindung zum Relay
+ * - isOwner: gibt dieses Gerät gerade den Ton für die Gruppe aus
+ * - group: letzter bekannter Gruppenzustand (Betrachter-Sicht, inkl.
+ *   extrapolierbarer Position — clients extrapolieren selbst)
  */
 
 import { create } from 'zustand';
-import type { PlaybackReportState } from '../services/subsonicService';
+import { createJSONStorage, persist } from 'zustand/middleware';
 
-interface RemotePlaybackState {
-  clientId: string;
-  state: PlaybackReportState;
-  trackId: string | null;
-  positionMs: number;
-  playbackRate: number;
-  timestamp: number;
+import { kvStorage } from './persistence';
+
+export interface LiveSyncDevice {
+  deviceId: string;
+  deviceName: string;
+  lastSeen: number;
 }
 
-interface RemoteQueueState {
-  clientId: string;
-  queue: string[];
-  currentIndex: number;
+/** Gruppenzustand gemäß PROTOCOL.md v1.1 (Relay → Client). */
+export interface LiveSyncGroupState {
+  activeDeviceId: string | null;
+  epoch: number;
+  trackId: string | null;
   positionMs: number;
-  timestamp: number;
+  positionServerTs: number;
+  isPlaying: boolean;
+  queue: string[] | null;
+  queueIndex: number | null;
+  devices: LiveSyncDevice[];
 }
 
 interface LiveSyncState {
-  // Einstellungen
+  /** Live-Sync aktiviert (persistiert). */
   enabled: boolean;
-  
-  // Verbindung
+  /** WebSocket zum Relay offen. */
   connected: boolean;
-  serverUrl: string | null;
-  
-  // Session
-  sessionId: string | null;
-  clientId: string | null;
-  isHost: boolean;
-  
-  // Teilnehmer
-  participants: string[];
-  
-  // Remote-Zustände (von anderen Clients)
-  remotePlaybackStates: Map<string, RemotePlaybackState>;
-  remoteQueueStates: Map<string, RemoteQueueState>;
-  
-  // UI-Zustand
-  showSessionModal: boolean;
-  showJoinModal: boolean;
-  joinSessionId: string;
-  
-  // Actions
+  /** Dieses Gerät ist der Owner (aktive Wiedergabequelle). */
+  isOwner: boolean;
+  /** Letzter bekannter Gruppenzustand; null bevor das erste welcome/state kam. */
+  group: LiveSyncGroupState | null;
+
   setEnabled: (enabled: boolean) => void;
   setConnected: (connected: boolean) => void;
-  setServerUrl: (url: string | null) => void;
-  setSession: (sessionId: string, clientId: string, isHost: boolean) => void;
-  clearSession: () => void;
-  setIsHost: (isHost: boolean) => void;
-  setParticipants: (participants: string[]) => void;
-  addParticipant: (clientId: string) => void;
-  removeParticipant: (clientId: string) => void;
-  setRemotePlaybackState: (state: RemotePlaybackState) => void;
-  clearRemotePlaybackState: (clientId: string) => void;
-  setRemoteQueue: (state: RemoteQueueState) => void;
-  clearRemoteQueue: (clientId: string) => void;
-  setShowSessionModal: (show: boolean) => void;
-  setShowJoinModal: (show: boolean) => void;
-  setJoinSessionId: (sessionId: string) => void;
+  setOwner: (isOwner: boolean) => void;
+  setGroup: (group: LiveSyncGroupState) => void;
   reset: () => void;
 }
 
-const initialState: Omit<LiveSyncState, keyof Omit<LiveSyncState, 'reset'>> = {
-  // Einstellungen
-  enabled: false,
-  
-  // Verbindung
+const runtimeState = {
   connected: false,
-  serverUrl: null,
-  
-  // Session
-  sessionId: null,
-  clientId: null,
-  isHost: false,
-  
-  // Teilnehmer
-  participants: [],
-  
-  // Remote-Zustände
-  remotePlaybackStates: new Map(),
-  remoteQueueStates: new Map(),
-  
-  // UI-Zustand
-  showSessionModal: false,
-  showJoinModal: false,
-  joinSessionId: '',
+  isOwner: false,
+  group: null as LiveSyncGroupState | null,
 };
 
-const useLiveSyncStore = create<LiveSyncState>()((set, get) => ({
-  ...initialState,
-  
-  setEnabled: (enabled) => {
-    set({ enabled });
-    if (!enabled) {
-      // Bei Deaktivierung alles zurücksetzen
-      get().clearSession();
-    }
-  },
-  
-  setConnected: (connected) => {
-    set({ connected });
-  },
-  
-  setServerUrl: (serverUrl) => {
-    set({ serverUrl });
-  },
-  
-  setSession: (sessionId, clientId, isHost) => {
-    set({
-      sessionId,
-      clientId,
-      isHost,
-      participants: isHost ? [clientId] : get().participants,
-    });
-  },
-  
-  clearSession: () => {
-    set({
-      sessionId: null,
-      clientId: null,
-      isHost: false,
-      participants: [],
-      remotePlaybackStates: new Map(),
-      remoteQueueStates: new Map(),
-    });
-  },
-  
-  setIsHost: (isHost) => {
-    set({ isHost });
-  },
-  
-  setParticipants: (participants) => {
-    set({ participants });
-  },
-  
-  addParticipant: (clientId) => {
-    const participants = get().participants;
-    if (!participants.includes(clientId)) {
-      set({ participants: [...participants, clientId] });
-    }
-  },
-  
-  removeParticipant: (clientId) => {
-    set({ 
-      participants: get().participants.filter(id => id !== clientId) 
-    });
-  },
-  
-  setRemotePlaybackState: (state) => {
-    set((prev) => {
-      const newMap = new Map(prev.remotePlaybackStates);
-      newMap.set(state.clientId, state);
-      return { remotePlaybackStates: newMap };
-    });
-  },
-  
-  clearRemotePlaybackState: (clientId) => {
-    set((prev) => {
-      const newMap = new Map(prev.remotePlaybackStates);
-      newMap.delete(clientId);
-      return { remotePlaybackStates: newMap };
-    });
-  },
-  
-  setRemoteQueue: (state) => {
-    set((prev) => {
-      const newMap = new Map(prev.remoteQueueStates);
-      newMap.set(state.clientId, state);
-      return { remoteQueueStates: newMap };
-    });
-  },
-  
-  clearRemoteQueue: (clientId) => {
-    set((prev) => {
-      const newMap = new Map(prev.remoteQueueStates);
-      newMap.delete(clientId);
-      return { remoteQueueStates: newMap };
-    });
-  },
-  
-  setShowSessionModal: (show) => {
-    set({ showSessionModal: show });
-  },
-  
-  setShowJoinModal: (show) => {
-    set({ showJoinModal: show });
-  },
-  
-  setJoinSessionId: (sessionId) => {
-    set({ joinSessionId: sessionId });
-  },
-  
-  reset: () => {
-    set(initialState);
-  },
-}));
+export const liveSyncStore = create<LiveSyncState>()(
+  persist(
+    (set) => ({
+      enabled: false,
+      ...runtimeState,
 
-export const liveSyncStore = useLiveSyncStore;
-
-// Selektoren für bequemen Zugriff
-export const useLiveSyncEnabled = () => 
-  useLiveSyncStore((state) => state.enabled);
-
-export const useLiveSyncConnected = () => 
-  useLiveSyncStore((state) => state.connected);
-
-export const useLiveSyncSessionId = () => 
-  useLiveSyncStore((state) => state.sessionId);
-
-export const useLiveSyncIsHost = () => 
-  useLiveSyncStore((state) => state.isHost);
-
-export const useLiveSyncParticipants = () => 
-  useLiveSyncStore((state) => state.participants);
-
-export const useLiveSyncRemotePlaybackStates = () => 
-  useLiveSyncStore((state) => state.remotePlaybackStates);
-
-export const useLiveSyncRemoteQueueStates = () => 
-  useLiveSyncStore((state) => state.remoteQueueStates);
-
-// Helper-Funktionen
-export const getSessionParticipantCount = (): number => {
-  const participants = liveSyncStore.getState().participants;
-  return participants.length;
-};
-
-export const getRemotePlaybackState = (clientId: string) => {
-  return liveSyncStore.getState().remotePlaybackStates.get(clientId);
-};
-
-export const getRemoteQueueState = (clientId: string) => {
-  return liveSyncStore.getState().remoteQueueStates.get(clientId);
-};
+      setEnabled: (enabled) => set({ enabled }),
+      setConnected: (connected) => set({ connected }),
+      setOwner: (isOwner) => set({ isOwner }),
+      setGroup: (group) => set({ group }),
+      reset: () => set(runtimeState),
+    }),
+    {
+      name: 'liveSyncStore',
+      storage: createJSONStorage(() => kvStorage),
+      partialize: (state) => ({ enabled: state.enabled }) as LiveSyncState,
+    },
+  ),
+);

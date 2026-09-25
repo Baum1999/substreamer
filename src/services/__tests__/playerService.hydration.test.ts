@@ -116,6 +116,9 @@ jest.mock('../subsonicService', () => ({
 
 const mockGetPersistedQueue = jest.fn().mockReturnValue(null);
 const mockGetPersistedPosition = jest.fn().mockReturnValue(null);
+// Live Sync v1.1: playerService registriert nur seine Steuerfunktionen hier —
+// der echte Service zieht expo-Native-Module, die in dieser Suite nicht laufen.
+jest.mock('../liveSyncService', () => ({ registerPlayerControls: jest.fn() }));
 jest.mock('../queuePersistenceService', () => ({
   persistQueue: jest.fn(),
   persistCurrentIndex: jest.fn(),

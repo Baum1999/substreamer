@@ -1,91 +1,51 @@
 /**
  * Live Sync Bootstrap - Initialisiert den LiveSyncService
  *
- * Wird beim App-Start aufgerufen, um den LiveSync-WebSocket-Service
- * zu initialisieren und mit dem App-Lifecycle zu verbinden.
+ * Wird beim App-Start über index.js (require) geladen und verbindet den
+ * Service mit dem App-Lifecycle: Vordergrund = verbinden (falls aktiviert),
+ * Hintergrund = trennen (Batterie).
  */
 
-import { AppState, AppStateStatus, Platform } from 'react-native';
-import { liveSyncStore } from '../store/liveSyncStore';
-import { connect, disconnect, cleanupLiveSyncService } from './liveSyncService';
+import { AppState, AppStateStatus, NativeEventSubscription } from 'react-native';
 
-// App State Listener für Live Sync
-let appStateListener: (nextAppState: AppStateStatus) => void;
+import { liveSyncStore } from '../store/liveSyncStore';
+import { cleanupLiveSyncService, connect, disconnect, initLiveSyncService } from './liveSyncService';
+
+let appStateSubscription: NativeEventSubscription | null = null;
 
 /**
- * Initialisiert den LiveSyncService
- * - Registriert App-State-Listener für Verbindungshandhabung
- * - Verbindet automatisch bei Aktivierung
- * - Trennt bei Hintergrund
+ * App-State-Listener registrieren und Service initialisieren.
+ * Idempotent — mehrfacher Aufruf ist ein No-op.
  */
-export function initLiveSyncService(): void {
-  // Abbruch, wenn bereits initialisiert
-  if (appStateListener) {
-    return;
-  }
+export function initLiveSyncBootstrap(): void {
+  if (appStateSubscription) return;
 
-  // App-State-Listener registrieren
-  appStateListener = (nextAppState: AppStateStatus) => {
-    const liveSyncState = liveSyncStore.getState();
-    
-    // Nur reagieren, wenn Live Sync aktiviert ist
-    if (!liveSyncState.enabled || !liveSyncState.sessionId) {
-      return;
-    }
+  initLiveSyncService();
 
-    // Im Vordergrund: Verbindung herstellen
+  appStateSubscription = AppState.addEventListener('change', (nextAppState: AppStateStatus) => {
+    if (!liveSyncStore.getState().enabled) return;
     if (nextAppState === 'active') {
-      // Kleine Verzögerung, um sicherzustellen, dass das Netzwerk bereit ist
+      // Kleine Verzögerung, damit das Netzwerk bereit ist.
       setTimeout(() => {
-        if (liveSyncStore.getState().enabled && liveSyncStore.getState().sessionId) {
-          connect();
-        }
+        if (liveSyncStore.getState().enabled) connect();
       }, 1000);
+    } else if (nextAppState === 'background') {
+      disconnect();
     }
-    // Im Hintergrund: Verbindung trennen (optional, um Batterie zu sparen)
-    // Auf mobilen Geräten können wir die Verbindung im Hintergrund halten
-    // if (nextAppState === 'background') {
-    //   disconnect();
-    // }
-  };
-
-  // Listener registrieren
-  AppState.addEventListener('change', appStateListener);
+  });
 
   console.log('[LiveSyncBootstrap] Service initialized');
 }
 
-/**
- * Bereinigt den LiveSyncService
- * - Entfernt App-State-Listener
- * - Trennt WebSocket-Verbindung
- */
+/** Listener entfernen und Service trennen. */
 export function cleanupLiveSyncBootstrap(): void {
-  // Listener entfernen
-  if (appStateListener) {
-    AppState.removeEventListener('change', appStateListener);
-    appStateListener = null as any;
+  if (appStateSubscription) {
+    appStateSubscription.remove();
+    appStateSubscription = null;
   }
-
-  // Service bereinigen
   cleanupLiveSyncService();
-
   console.log('[LiveSyncBootstrap] Service cleaned up');
 }
 
-/**
- * Manuell verbinden (z.B. nach Session-Erstellung)
- */
-export function manualConnect(): void {
-  const liveSyncState = liveSyncStore.getState();
-  if (liveSyncState.enabled && liveSyncState.sessionId) {
-    connect();
-  }
-}
-
-/**
- * Manuell trennen (z.B. bei Session-Beenden)
- */
-export function manualDisconnect(): void {
-  disconnect();
-}
+// Selbst-Registrierung: index.js require()'t dieses Modul nur.
+initLiveSyncBootstrap();
