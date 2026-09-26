@@ -50,7 +50,17 @@ const mockControls = {
   skipToPrevious: jest.fn(() => Promise.resolve()),
   seekTo: jest.fn(() => Promise.resolve()),
   restoreServerQueue: jest.fn(() => Promise.resolve(true)),
+  setVolume: jest.fn(() => Promise.resolve()),
+  getVolume: jest.fn(() => 0.55),
+  skipToTrack: jest.fn(() => Promise.resolve()),
+  addToQueue: jest.fn(() => Promise.resolve()),
+  removeFromQueue: jest.fn(() => Promise.resolve()),
 };
+
+/** Per Test konfigurierbarer Subsonic-API-Mock (null = kein API/offline). */
+let mockApi: {
+  getSong: (args: { id: string }) => Promise<{ status: string; song?: any }>;
+} | null = null;
 
 jest.mock('expo-crypto', () => ({
   CryptoDigestAlgorithm: { MD5: 'MD5' },
@@ -79,7 +89,7 @@ jest.mock('../../store/liveSyncStore', () => ({
 }));
 
 jest.mock('../subsonicService', () => ({
-  getApi: jest.fn(() => null),
+  getApi: jest.fn(() => mockApi),
   normalizeServerUrl: (url: string) => url,
 }));
 
@@ -120,6 +130,7 @@ beforeEach(() => {
   mockLiveSyncState.enabled = true;
   mockLiveSyncState.isOwner = false;
   mockLiveSyncState.group = null;
+  mockApi = null;
   // Cross-Test-Leak verhindern: Tests duerfen den Player-Zustand mutieren.
   mockPlayerState.playbackState = 'playing';
   mockPlayerState.currentTrack = { id: 'track-42' } as any;
@@ -372,5 +383,210 @@ describe('liveSyncService (v1.1)', () => {
     const takeover = lastSent();
     expect(takeover.type).toBe('takeover_request');
     expect(takeover.resume).toBe(true);
+  });
+
+  it('requestHandoff schickt targetDeviceId und resume (v1.2)', async () => {
+    await service.connect();
+    openSocket();
+    service.requestHandoff('device-C', { resume: true });
+    const handoff = lastSent();
+    expect(handoff.type).toBe('handoff_request');
+    expect(handoff.targetDeviceId).toBe('device-C');
+    expect(handoff.resume).toBe(true);
+    expect(handoff.epoch).toBe(0);
+  });
+
+  it('heartbeat sendet die volume der player-controls (v1.2)', async () => {
+    service.registerPlayerControls(mockControls);
+    await service.connect();
+    openSocket();
+
+    receive({
+      type: 'welcome',
+      group: {
+        activeDeviceId: 'device-uuid-1',
+        epoch: 1,
+        trackId: null,
+        positionMs: 0,
+        positionServerTs: Date.now(),
+        isPlaying: false,
+        volume: null,
+        queue: null,
+        queueIndex: null,
+        devices: [],
+      },
+    });
+
+    jest.advanceTimersByTime(3000);
+    const heartbeats = mockWs.sent
+      .map((raw) => JSON.parse(raw))
+      .filter((m) => m.type === 'heartbeat');
+    expect(heartbeats).toHaveLength(1);
+    expect(heartbeats[0].volume).toBe(0.55);
+  });
+
+  it('state ohne volume-feld behaelt den letzten bekannten stand', async () => {
+    await service.connect();
+    openSocket();
+
+    receive({
+      type: 'state',
+      activeDeviceId: 'anderes-geraet',
+      epoch: 3,
+      trackId: 'x',
+      positionMs: 1000,
+      positionServerTs: Date.now(),
+      isPlaying: true,
+      volume: 0.4,
+      queue: null,
+      queueIndex: null,
+      devices: [],
+    });
+    expect(mockLiveSyncState.group?.volume).toBe(0.4);
+
+    // volume abwesend = unverändert (gleiche Konvention wie queue)
+    receive({
+      type: 'state',
+      activeDeviceId: 'anderes-geraet',
+      epoch: 3,
+      trackId: 'x',
+      positionMs: 2000,
+      positionServerTs: Date.now(),
+      isPlaying: true,
+      queue: null,
+      queueIndex: null,
+      devices: [],
+    });
+    expect(mockLiveSyncState.group?.volume).toBe(0.4);
+
+    receive({
+      type: 'state',
+      activeDeviceId: 'anderes-geraet',
+      epoch: 3,
+      trackId: 'x',
+      positionMs: 3000,
+      positionServerTs: Date.now(),
+      isPlaying: true,
+      volume: 0.9,
+      queue: null,
+      queueIndex: null,
+      devices: [],
+    });
+    expect(mockLiveSyncState.group?.volume).toBe(0.9);
+  });
+
+  it('command_forward: volume, play_index und remove erreichen die controls (v1.2)', async () => {
+    service.registerPlayerControls(mockControls);
+    await service.connect();
+    openSocket();
+    receive({
+      type: 'welcome',
+      group: {
+        activeDeviceId: 'device-uuid-1',
+        epoch: 1,
+        trackId: 'x',
+        positionMs: 0,
+        positionServerTs: Date.now(),
+        isPlaying: false,
+        volume: null,
+        queue: null,
+        queueIndex: null,
+        devices: [],
+      },
+    });
+
+    receive({ type: 'command_forward', action: 'volume', value: 0.3 });
+    receive({ type: 'command_forward', action: 'play_index', value: 2 });
+    receive({ type: 'command_forward', action: 'remove', value: 1 });
+
+    expect(mockControls.setVolume).toHaveBeenCalledWith(0.3);
+    expect(mockControls.skipToTrack).toHaveBeenCalledWith(2);
+    expect(mockControls.removeFromQueue).toHaveBeenCalledWith(1);
+  });
+
+  it('command_forward add: trackId wird selbst geladen und angehaengt', async () => {
+    service.registerPlayerControls(mockControls);
+    const remoteSong = { id: 'track-99', title: 'Neu', artist: 'Wer' };
+    mockApi = { getSong: jest.fn(async () => ({ status: 'ok', song: remoteSong })) };
+    await service.connect();
+    openSocket();
+    receive({
+      type: 'welcome',
+      group: {
+        activeDeviceId: 'device-uuid-1',
+        epoch: 1,
+        trackId: 'x',
+        positionMs: 0,
+        positionServerTs: Date.now(),
+        isPlaying: false,
+        volume: null,
+        queue: null,
+        queueIndex: null,
+        devices: [],
+      },
+    });
+
+    receive({ type: 'command_forward', action: 'add', value: 'track-99' });
+
+    await Promise.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(mockApi.getSong).toHaveBeenCalledWith({ id: 'track-99' });
+    expect(mockControls.addToQueue).toHaveBeenCalledWith([remoteSong]);
+  });
+
+  it('takeover_granted an self mit resume stellt die remote-queue wieder her', async () => {
+    service.registerPlayerControls(mockControls);
+    mockApi = {
+      getSong: jest.fn(async ({ id }: { id: string }) => ({
+        status: 'ok',
+        song: { id, title: `Titel ${id}`, duration: 200 },
+      })),
+    };
+    await service.connect();
+    openSocket();
+    receive({
+      type: 'welcome',
+      group: {
+        activeDeviceId: 'anderes-geraet',
+        epoch: 4,
+        trackId: 'track-42',
+        positionMs: 5000,
+        positionServerTs: Date.now(),
+        isPlaying: true,
+        volume: null,
+        queue: null,
+        queueIndex: null,
+        devices: [],
+      },
+    });
+
+    receive({
+      type: 'takeover_granted',
+      epoch: 5,
+      activeDeviceId: 'device-uuid-1',
+      trackId: 'track-42',
+      positionMs: 5000,
+      positionServerTs: Date.now(),
+      isPlaying: true,
+      queue: ['track-42', 'track-43'],
+      queueIndex: 0,
+      resume: true,
+    });
+
+    await Promise.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(mockControls.restoreServerQueue).toHaveBeenCalledWith(
+      [expect.objectContaining({ id: 'track-42' }), expect.objectContaining({ id: 'track-43' })],
+      0,
+      expect.any(Number),
+    );
   });
 });

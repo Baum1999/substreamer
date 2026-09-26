@@ -20,7 +20,7 @@ export interface LiveSyncDevice {
   lastSeen: number;
 }
 
-/** Gruppenzustand gemäß PROTOCOL.md v1.1 (Relay → Client). */
+/** Gruppenzustand gemäß PROTOCOL.md v1.2 (Relay → Client). */
 export interface LiveSyncGroupState {
   activeDeviceId: string | null;
   epoch: number;
@@ -28,6 +28,8 @@ export interface LiveSyncGroupState {
   positionMs: number;
   positionServerTs: number;
   isPlaying: boolean;
+  /** Lautstärke des Owners (0..1) für die Fernbedienungs-Anzeige; Feld im state-Broadcast abwesend = unverändert. */
+  volume: number | null;
   queue: string[] | null;
   queueIndex: number | null;
   devices: LiveSyncDevice[];

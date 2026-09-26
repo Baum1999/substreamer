@@ -135,8 +135,8 @@ export async function initPlayer(): Promise<void> {
   if (isPlayerReady) return;
   isPlayerReady = true;
 
-  // Live Sync (PROTOCOL.md v1.1): Steuerfunktionen für command_forward und
-  // nahtloses Takeover bereitstellen. Import-Richtung bewusst nur
+  // Live Sync (PROTOCOL.md v1.2): Steuerfunktionen für command_forward und
+  // nahtloses Takeover/Handoff bereitstellen. Import-Richtung bewusst nur
   // playerService → liveSyncService (kein Zirkularimport).
   registerPlayerControls({
     togglePlayPause,
@@ -144,6 +144,11 @@ export async function initPlayer(): Promise<void> {
     skipToPrevious,
     seekTo,
     restoreServerQueue,
+    setVolume,
+    getVolume: () => tp.getVolume(),
+    skipToTrack,
+    addToQueue,
+    removeFromQueue,
   });
 
   // Lock-screen / notification skip buttons (track vs interval) from settings.
@@ -721,6 +726,11 @@ export async function skipToTrack(index: number): Promise<void> {
   await awaitHydration();
   await tp.skipToIndex(index);
   await tp.play();
+}
+
+/** Set playback volume (0..1). Remote-driven via Live Sync, runtime-only. */
+export async function setVolume(volume: number): Promise<void> {
+  await tp.setVolume(Math.max(0, Math.min(1, volume)));
 }
 
 /**

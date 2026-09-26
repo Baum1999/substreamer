@@ -36,6 +36,13 @@ export interface LiveSyncPlayerControls {
   skipToPrevious: () => Promise<void>;
   seekTo: (positionSec: number) => Promise<void>;
   restoreServerQueue: (queue: Child[], index: number, positionSec: number) => Promise<boolean>;
+  /** Lautstärke 0..1 setzen/lesen (Fernbedienung, PROTOCOL.md v1.2). */
+  setVolume: (volume: number) => Promise<void>;
+  getVolume: () => number;
+  /** Queue-Fernsteuerung: Track an Index abspielen / hinten anfügen / Index entfernen. */
+  skipToTrack: (index: number) => Promise<void>;
+  addToQueue: (tracks: Child[]) => Promise<void>;
+  removeFromQueue: (index: number) => Promise<void>;
 }
 
 let playerControls: LiveSyncPlayerControls | null = null;
@@ -121,8 +128,8 @@ function applyGroupState(group: LiveSyncGroupState): void {
 }
 
 /**
- * state-Nachricht: queue/queueIndex sind nur bei Änderung enthalten
- * (Feld abwesend = unverändert, siehe PROTOCOL.md v1.1).
+ * state-Nachricht: queue/queueIndex/volume sind nur bei Änderung enthalten
+ * (Feld abwesend = unverändert, siehe PROTOCOL.md).
  */
 function applyStateMessage(msg: Record<string, unknown> & LiveSyncGroupState): void {
   const store = liveSyncStore.getState();
@@ -134,6 +141,7 @@ function applyStateMessage(msg: Record<string, unknown> & LiveSyncGroupState): v
     positionMs: msg.positionMs,
     positionServerTs: msg.positionServerTs,
     isPlaying: msg.isPlaying,
+    volume: 'volume' in msg ? msg.volume : previous?.volume ?? null,
     queue: 'queue' in msg ? msg.queue : previous?.queue ?? null,
     queueIndex: 'queueIndex' in msg ? msg.queueIndex : previous?.queueIndex ?? null,
     devices: msg.devices,
@@ -158,10 +166,39 @@ export function requestTakeover(options?: { resume?: boolean }): void {
 }
 
 /**
+ * Session an ein anderes Gerät übergeben (PROTOCOL.md v1.2). Darf jedes
+ * verbundene Gerät anfordern — auch unbeteiligt. resume=true = das Ziel lädt
+ * Queue + Position und spielt nahtlos weiter.
+ */
+export function requestHandoff(
+  targetDeviceId: string,
+  options?: { resume?: boolean },
+): void {
+  send({
+    type: 'handoff_request',
+    epoch,
+    targetDeviceId,
+    resume: options?.resume === true,
+  });
+}
+
+/** Verfügbare Fernsteuerungs-Aktionen (command → Owner, PROTOCOL.md v1.2). */
+export type RemoteCommandAction =
+  | 'next'
+  | 'pause'
+  | 'play'
+  | 'previous'
+  | 'seek'
+  | 'volume'
+  | 'play_index'
+  | 'add'
+  | 'remove';
+
+/**
  * Fernbefehl an den Owner weiterleiten lassen (PROTOCOL.md: command wird vom
  * Relay an den Owner gereicht, nicht selbst ausgeführt).
  */
-export function sendCommand(action: 'next' | 'pause' | 'play' | 'previous' | 'seek', value?: number): void {
+export function sendCommand(action: RemoteCommandAction, value?: number | string): void {
   send({ type: 'command', action, value });
 }
 
@@ -270,6 +307,38 @@ function handleCommandForward(action: string, value?: unknown): void {
     case 'previous':
       fireAndForget(playerControls!.skipToPrevious(), 'livesync-command-previous');
       break;
+    case 'volume':
+      if (typeof value === 'number') {
+        fireAndForget(playerControls!.setVolume(value), 'livesync-command-volume');
+      }
+      break;
+    case 'play_index':
+      if (typeof value === 'number' && value >= 0) {
+        fireAndForget(playerControls!.skipToTrack(value), 'livesync-command-play-index');
+      }
+      break;
+    case 'remove':
+      if (typeof value === 'number' && value >= 0) {
+        fireAndForget(playerControls!.removeFromQueue(value), 'livesync-command-remove');
+      }
+      break;
+    case 'add':
+      // Metadaten holt der Owner selbst von seinem Server — das Relay
+      // transportiert nur die trackId (PROTOCOL.md).
+      if (typeof value === 'string' && value.length > 0) {
+        fireAndForget(
+          (async () => {
+            const api = getApi();
+            if (!api) return;
+            const response = await api.getSong({ id: value });
+            if (response.status === 'ok' && response.song) {
+              await playerControls!.addToQueue([response.song]);
+            }
+          })(),
+          'livesync-command-add',
+        );
+      }
+      break;
     default:
       console.warn('[LiveSync] Unknown command action:', action);
   }
@@ -370,6 +439,9 @@ function sendHeartbeat(): void {
     trackId: currentTrack?.id ?? null,
     positionMs: Math.max(0, Math.round(position * 1000)),
     isPlaying: playbackState === 'playing',
+    // Lautstärke für die Fernbedienungs-Anzeige der Zuschauer (v1.2); immer
+    // mitsenden — das Relay leitet es als state-Broadcast weiter.
+    volume: playerControls ? playerControls.getVolume() : null,
   };
 
   const queueKey = JSON.stringify([queue.map((child) => child.id), currentTrackIndex]);
