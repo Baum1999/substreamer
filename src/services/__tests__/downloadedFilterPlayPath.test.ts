@@ -43,6 +43,10 @@ jest.mock('../queuePersistenceService', () => ({
 
 jest.mock('../sslTrustService', () => ({ syncProxyUpstreams: jest.fn() }));
 
+// playerService importiert liveSyncService (registerPlayerControls); dessen
+// expo-crypto-Import hat im Jest-Environment keine Native-Bridge.
+jest.mock('../liveSyncService', () => ({ registerPlayerControls: jest.fn() }));
+
 import type { Child } from 'subsonic-api';
 
 import { ensureNormalizedSchema } from '../../db/createNormalizedTables';
