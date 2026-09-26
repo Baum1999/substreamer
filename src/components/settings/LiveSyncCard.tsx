@@ -2,19 +2,16 @@ import { Pressable, StyleSheet, Switch, Text, View } from 'react-native';
 import { useTranslation } from 'react-i18next';
 
 import { useTheme } from '../../hooks/useTheme';
-import {
-  requestTakeover,
-  sendCommand,
-  toggleLiveSync,
-} from '../../services/liveSyncService';
+import { toggleLiveSync } from '../../services/liveSyncService';
+import { liveSyncSessionSheetStore } from '../../store/liveSyncSessionSheetStore';
 import { liveSyncStore } from '../../store/liveSyncStore';
 import { settingsStyles } from '../../styles/settingsStyles';
 import { SettingsSectionTitle } from './SettingsSectionTitle';
 
 /**
- * Live Sync (PROTOCOL.md v1.1): Gruppe = Navidrome-User. Zeigt Verbindungs-
- * status, aktives Gerät (Owner) und Geräteliste; als Betrachter kann man die
- * laufende Session nahtlos übernehmen oder den Owner fernsteuern.
+ * Live Sync (PROTOCOL.md v1.2): Gruppe = Navidrome-User. Schaltet die
+ * Verbindung und öffnet die Session-Verwaltung (Fernsteuerung, Übernahme,
+ * Übergabe an andere Geräte) im LiveSyncSessionSheet.
  */
 export function LiveSyncCard() {
   const { t } = useTranslation();
@@ -27,7 +24,6 @@ export function LiveSyncCard() {
 
   const ownerDevice = group?.devices.find((d) => d.deviceId === group.activeDeviceId) ?? null;
   const deviceNames = group?.devices.map((d) => d.deviceName).join(', ') ?? '';
-  const hasActiveSession = !!group?.activeDeviceId;
 
   return (
     <View style={settingsStyles.section}>
@@ -84,52 +80,22 @@ export function LiveSyncCard() {
               </View>
             )}
 
-            {!isOwner && hasActiveSession && (
-              <View style={settingsStyles.actionRow}>
-                <Pressable
-                  onPress={() => requestTakeover({ resume: true })}
-                  disabled={!connected}
-                  style={({ pressed }) => [
-                    settingsStyles.actionRowButton,
-                    { borderColor: colors.border, borderWidth: StyleSheet.hairlineWidth },
-                    pressed && settingsStyles.pressed,
-                    !connected && settingsStyles.disabled,
-                  ]}
-                >
-                  <Text style={[settingsStyles.actionRowButtonText, { color: colors.textPrimary }]}>
-                    {t('liveSyncTakeOver')}
-                  </Text>
-                </Pressable>
-                <Pressable
-                  onPress={() => sendCommand('pause')}
-                  disabled={!connected}
-                  style={({ pressed }) => [
-                    settingsStyles.actionRowButton,
-                    { borderColor: colors.border, borderWidth: StyleSheet.hairlineWidth },
-                    pressed && settingsStyles.pressed,
-                    !connected && settingsStyles.disabled,
-                  ]}
-                >
-                  <Text style={[settingsStyles.actionRowButtonText, { color: colors.textPrimary }]}>
-                    {t('liveSyncPause')}
-                  </Text>
-                </Pressable>
-                <Pressable
-                  onPress={() => sendCommand('next')}
-                  disabled={!connected}
-                  style={({ pressed }) => [
-                    settingsStyles.actionRowButton,
-                    { borderColor: colors.border, borderWidth: StyleSheet.hairlineWidth },
-                    pressed && settingsStyles.pressed,
-                    !connected && settingsStyles.disabled,
-                  ]}
-                >
-                  <Text style={[settingsStyles.actionRowButtonText, { color: colors.textPrimary }]}>
-                    {t('liveSyncNext')}
-                  </Text>
-                </Pressable>
-              </View>
-            )}
+            <View style={styles.sessionRow}>
+              <Pressable
+                onPress={() => liveSyncSessionSheetStore.getState().showSheet()}
+                disabled={!connected}
+                style={({ pressed }) => [
+                  styles.sessionButton,
+                  { borderColor: colors.border, borderWidth: StyleSheet.hairlineWidth },
+                  pressed && settingsStyles.pressed,
+                  !connected && settingsStyles.disabled,
+                ]}
+              >
+                <Text style={[styles.sessionButtonText, { color: colors.textPrimary }]}>
+                  {t('liveSyncOpenSession')}
+                </Text>
+              </Pressable>
+            </View>
           </>
         )}
       </View>
@@ -161,4 +127,14 @@ const styles = StyleSheet.create({
     paddingHorizontal: 16,
     gap: 4,
   },
+  sessionRow: {
+    paddingVertical: 10,
+    paddingHorizontal: 16,
+  },
+  sessionButton: {
+    paddingVertical: 10,
+    borderRadius: 8,
+    alignItems: 'center',
+  },
+  sessionButtonText: { fontSize: 14, fontWeight: '500' },
 });

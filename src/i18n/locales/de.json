@@ -1036,5 +1036,10 @@
   "liveSyncNoDevices": "Keine anderen Ger\u00e4te verbunden",
   "liveSyncTakeOver": "\u00dcbernehmen & abspielen",
   "liveSyncPause": "Pause",
-  "liveSyncNext": "N\u00e4chster Titel"
+  "liveSyncNext": "N\u00e4chster Titel",
+  "liveSyncOpenSession": "Session öffnen",
+  "liveSyncVolume": "Lautstärke",
+  "liveSyncQueue": "Warteschlange",
+  "liveSyncHandoff": "Hier abspielen",
+  "liveSyncOwnerBadge": "Spielt gerade"
 }

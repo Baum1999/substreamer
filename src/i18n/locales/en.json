@@ -1181,5 +1181,10 @@
   "liveSyncNoDevices": "No other devices connected",
   "liveSyncTakeOver": "Take over & play",
   "liveSyncPause": "Pause",
-  "liveSyncNext": "Next track"
+  "liveSyncNext": "Next track",
+  "liveSyncOpenSession": "Open session",
+  "liveSyncVolume": "Volume",
+  "liveSyncQueue": "Queue",
+  "liveSyncHandoff": "Play here",
+  "liveSyncOwnerBadge": "Playing"
 }

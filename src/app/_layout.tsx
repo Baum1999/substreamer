@@ -53,6 +53,7 @@ import { OnboardingGuide } from '../components/OnboardingGuide';
 import { BackgroundPlaybackPromptModal } from '../components/BackgroundPlaybackPromptModal';
 import { SetRatingSheet } from '../components/SetRatingSheet';
 import { SleepTimerSheet } from '../components/SleepTimerSheet';
+import { LiveSyncSessionSheet } from '../components/livesync/LiveSyncSessionSheet';
 import { PlaybackToast } from '../components/PlaybackToast';
 import { ProcessingOverlay } from '../components/ProcessingOverlay';
 import { useDownloadBackgroundNotification } from '../hooks/useDownloadBackgroundNotification';
@@ -925,6 +926,9 @@ export default function RootLayout() {
 
       {/* Global bookmark name/rename sheet driven by bookmarkSheetStore */}
       <BookmarkNameSheet />
+
+      {/* Global Live Sync session sheet driven by liveSyncSessionSheetStore */}
+      <LiveSyncSessionSheet />
 
       {/* Global themed alert host driven by themedAlertStore — decouples
           alert Modal lifecycle from any caller's React subtree so chained

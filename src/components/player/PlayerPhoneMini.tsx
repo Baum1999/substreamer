@@ -7,6 +7,7 @@ import { useTranslation } from 'react-i18next';
 import Animated, { useAnimatedStyle } from 'react-native-reanimated';
 
 import { CachedImage } from '@/components/CachedImage';
+import { LiveSyncRemoteMini } from '@/components/livesync/LiveSyncRemoteMini';
 import { MarqueeText } from '@/components/MarqueeText';
 import WaveformLogo from '@/components/WaveformLogo';
 import { useImagePalette } from '@/hooks/useImagePalette';
@@ -66,7 +67,10 @@ export function PlayerPhoneMini() {
   const router = useRouter();
   const openPlayer = useCallback(() => router.push('/player'), [router]);
 
-  if (!currentTrack) return null;
+  // Spielt lokal nichts, aber ein anderes Gerät der Live-Sync-Gruppe: den
+  // Mini-Player als Remote-Sitzung rendern (Fernbedienung ist die Default-Rolle
+  // jedes Nicht-Owner-Geräts). Ohne Remote-Session: wie bisher kein Mini-Player.
+  if (!currentTrack) return <LiveSyncRemoteMini />;
 
   /** Append alpha hex to a colour string (supports #RGB, #RRGGBB). */
   const withAlpha = (hex: string, alpha: number) => {
