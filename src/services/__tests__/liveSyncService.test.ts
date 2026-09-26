@@ -1,9 +1,10 @@
 /**
- * Tests für LiveSyncService (PROTOCOL.md v1.1)
+ * Tests für LiveSyncService (PROTOCOL.md v1.3)
  *
- * Testet: hello mit Credential, welcome/state-Anwendung, Owner-Heartbeat mit
- * Queue-Passthrough, impliziten Takeover, nahtlosen Resume-Takeover,
- * command_forward und das Stoppen nach Duplikat-Kick.
+ * Testet: hello mit Credential + sessionId, welcome/state-Anwendung inkl.
+ * sessions-Übersicht, Owner-Heartbeat mit Queue-Passthrough, impliziten
+ * Takeover, nahtlosen Resume-Takeover, command_forward, das Stoppen nach
+ * Duplikat-Kick und die Multi-Play-Sessions (create/switch).
  */
 
 import type { LiveSyncGroupState } from '../../store/liveSyncStore';
@@ -27,11 +28,19 @@ const mockPlayerState = {
 };
 const mockLiveSyncState = {
   enabled: true,
+  sessionId: 'default',
   connected: false,
   isOwner: false,
   group: null as LiveSyncGroupState | null,
+  sessions: [] as any[],
   setEnabled: jest.fn((v: boolean) => {
     mockLiveSyncState.enabled = v;
+  }),
+  setSessionId: jest.fn((id: string) => {
+    mockLiveSyncState.sessionId = id;
+  }),
+  setSessions: jest.fn((s: any[]) => {
+    mockLiveSyncState.sessions = s;
   }),
   setConnected: jest.fn((v: boolean) => {
     mockLiveSyncState.connected = v;
@@ -131,6 +140,8 @@ beforeEach(() => {
   mockLiveSyncState.isOwner = false;
   mockLiveSyncState.group = null;
   mockApi = null;
+  mockLiveSyncState.sessionId = 'default';
+  mockLiveSyncState.sessions = [];
   // Cross-Test-Leak verhindern: Tests duerfen den Player-Zustand mutieren.
   mockPlayerState.playbackState = 'playing';
   mockPlayerState.currentTrack = { id: 'track-42' } as any;
@@ -588,5 +599,136 @@ describe('liveSyncService (v1.1)', () => {
       0,
       expect.any(Number),
     );
+  });
+});
+
+describe('liveSyncService multi-sessions (v1.3)', () => {
+  it('hello schickt die persistierte sessionId mit', async () => {
+    mockLiveSyncState.sessionId = 'sabc123';
+    await service.connect();
+    openSocket();
+    const hello = lastSent();
+    expect(hello.type).toBe('hello');
+    expect(hello.sessionId).toBe('sabc123');
+  });
+
+  it('welcome uebernimmt sessionId und sessions-uebersicht in den store', async () => {
+    await service.connect();
+    openSocket();
+    receive({
+      type: 'welcome',
+      sessionId: 'sxyz789',
+      group: {
+        sessionId: 'sxyz789',
+        activeDeviceId: 'anderes-geraet',
+        epoch: 3,
+        trackId: 'x',
+        positionMs: 0,
+        positionServerTs: Date.now(),
+        isPlaying: false,
+        queue: null,
+        queueIndex: null,
+        devices: [],
+      },
+      sessions: [
+        { sessionId: 'default', createdAt: 1, activeDeviceId: 'a', isPlaying: true, trackId: 't', devices: [] },
+        { sessionId: 'sxyz789', createdAt: 2, activeDeviceId: 'b', isPlaying: false, trackId: null, devices: [] },
+      ],
+    });
+    expect(mockLiveSyncState.setSessionId).toHaveBeenCalledWith('sxyz789');
+    expect(mockLiveSyncState.setSessions).toHaveBeenCalledWith(
+      expect.arrayContaining([expect.objectContaining({ sessionId: 'default' })]),
+    );
+  });
+
+  it('sessions-nachricht aktualisiert die uebersicht ohne group', async () => {
+    await service.connect();
+    openSocket();
+    receive({
+      type: 'sessions',
+      sessions: [
+        { sessionId: 'default', createdAt: 1, activeDeviceId: null, isPlaying: false, trackId: null, devices: [] },
+      ],
+    });
+    expect(mockLiveSyncState.setSessions).toHaveBeenCalledTimes(1);
+    expect(mockLiveSyncState.group).toBeNull();
+  });
+
+  it('createSession sendet session_create; laufende wiedergabe uebernimmt die neue session', async () => {
+    await service.connect();
+    openSocket();
+    service.createSession();
+    expect(lastSent().type).toBe('session_create');
+
+    // welcome der frischen session: kein owner, epoch 0 -> impliziter takeover
+    receive({
+      type: 'welcome',
+      sessionId: 'snew01',
+      group: {
+        sessionId: 'snew01',
+        activeDeviceId: null,
+        epoch: 0,
+        trackId: null,
+        positionMs: 0,
+        positionServerTs: Date.now(),
+        isPlaying: false,
+        queue: null,
+        queueIndex: null,
+        devices: [],
+      },
+      sessions: [],
+    });
+    const takeover = mockWs.sent
+      .map((raw) => JSON.parse(raw))
+      .find((m) => m.type === 'takeover_request');
+    expect(takeover).toBeDefined();
+    expect(takeover.epoch).toBe(0);
+  });
+
+  it('switchSession sendet session_switch und klaut beim ansehen keine ownership', async () => {
+    await service.connect();
+    openSocket();
+    service.initLiveSyncService(); // watcher starten
+    service.switchSession('sxyz789');
+    const switchMsg = lastSent();
+    expect(switchMsg.type).toBe('session_switch');
+    expect(switchMsg.sessionId).toBe('sxyz789');
+
+    // welcome der fremden session waehrend lokale wiedergabe laeuft:
+    // KEIN impliziter takeover (nur ansehen)
+    receive({
+      type: 'welcome',
+      sessionId: 'sxyz789',
+      group: {
+        sessionId: 'sxyz789',
+        activeDeviceId: 'anderes-geraet',
+        epoch: 3,
+        trackId: 'x',
+        positionMs: 0,
+        positionServerTs: Date.now(),
+        isPlaying: true,
+        queue: null,
+        queueIndex: null,
+        devices: [],
+      },
+      sessions: [],
+    });
+    expect(
+      mockWs.sent.some((raw) => raw.includes('takeover_request')),
+    ).toBe(false);
+
+    // Aber der naechste play-uebergang uebernimmt dann doch (watcher)
+    const subscribe = require('../../store/playerStore').playerStore.subscribe as jest.Mock;
+    const listener = subscribe.mock.calls[0][0];
+    listener({ playbackState: 'playing' }, { playbackState: 'paused' });
+    expect(
+      mockWs.sent.map((raw) => JSON.parse(raw)).find((m) => m.type === 'takeover_request'),
+    ).toBeDefined();
+  });
+
+  it('createSession ohne offenen socket sendet nichts', async () => {
+    await service.connect(); // socket nicht geoeffnet
+    service.createSession();
+    expect(mockWs.sent.some((raw) => raw.includes('session_create'))).toBe(false);
   });
 });

@@ -1,11 +1,15 @@
 /**
- * Live Sync Service - WebSocket-Synchronisation nach PROTOCOL.md v1.1
+ * Live Sync Service - WebSocket-Synchronisation nach PROTOCOL.md v1.3
  *
- * Gruppe = Navidrome-User (implizit über die Authentifizierung), kein
- * Session-Konzept mehr. Der Owner sendet heartbeats, alle anderen Geräte
- * sind Betrachter/Fernbedienungen und können übernehmen:
+ * Gruppe = Navidrome-User (implizit über die Authentifizierung) mit MEHREREN
+ * Play-Sessions: Jede Verbindung abonniert genau eine (persistierte
+ * sessionId, Default "default"). Der Owner einer Session sendet heartbeats,
+ * alle anderen Abonnenten sind Betrachter/Fernbedienungen und können übernehmen:
  * - implizit: lokales Play während ein anderes Gerät Owner ist
  * - nahtlos (resume): Queue + Position des Owners laden und weiterplayen
+ * Zusatzsessions macht man per createSession() auf (Button im Player),
+ * mit switchSession() schaltet man — z.B. von einem dritten Gerät — zwischen
+ * den Sessions des Users um, um sie getrennt anzuzeigen/zu steuern.
  *
  * Spieler-Anbindung: playerService registriert seine Steuerfunktionen per
  * registerPlayerControls() (Import-Richtung bewusst nur playerService →
@@ -16,7 +20,11 @@ import * as ExpoCrypto from 'expo-crypto';
 
 import { authStore } from '../store/authStore';
 import { deviceIdentityStore } from '../store/deviceIdentityStore';
-import { liveSyncStore, type LiveSyncGroupState } from '../store/liveSyncStore';
+import {
+  DEFAULT_SESSION_ID,
+  liveSyncStore,
+  type LiveSyncGroupState,
+} from '../store/liveSyncStore';
 import { playerStore } from '../store/playerStore';
 import { fireAndForget } from '../utils/fireAndForget';
 import { getApi, normalizeServerUrl } from './subsonicService';
@@ -61,9 +69,16 @@ let isOwner = false;
 let suppressAutoTakeoverUntil = 0;
 /** Queue-Darstellung des letzten gesendeten Heartbeats (null = noch nichts gesendet). */
 let lastSentQueueKey: string | null = null;
-/** Nach Duplikat-Kick (PROTOCOL.md v1.1) nicht automatisch neu verbinden. */
+/** Nach Duplikat-Kick (PROTOCOL.md) nicht automatisch neu verbinden. */
 let blockedByDuplicateDeviceId = false;
 let playerWatcherUnsubscribe: (() => void) | null = null;
+/**
+ * Warum kommt der nächste welcome: session_create, session_switch oder hello
+ * (Reconnect)? Nach create übernimmt laufende lokale Wiedergabe die neue
+ * Session; nach switch NICHT (bloßes Ansehen soll keine Ownership klauen);
+ * nach hello wie gehabt den stummen Play nachholen.
+ */
+let sessionWelcomeMode: 'create' | 'switch' | null = null;
 
 /**
  * Subsonic-Credential-Querystring für hello bauen: `u=...&t=...&s=...`
@@ -135,6 +150,7 @@ function applyStateMessage(msg: Record<string, unknown> & LiveSyncGroupState): v
   const store = liveSyncStore.getState();
   const previous = store.group;
   const merged: LiveSyncGroupState = {
+    sessionId: 'sessionId' in msg ? msg.sessionId : previous?.sessionId,
     activeDeviceId: msg.activeDeviceId,
     epoch: msg.epoch,
     trackId: msg.trackId,
@@ -160,7 +176,7 @@ function send(msg: Record<string, unknown>): boolean {
   }
 }
 
-/** Takeover anfragen. resume=true = Session nahtlos übernehmen (v1.1). */
+/** Takeover anfragen. resume=true = Session nahtlos übernehmen. */
 export function requestTakeover(options?: { resume?: boolean }): void {
   send({ type: 'takeover_request', epoch, resume: options?.resume === true });
 }
@@ -193,6 +209,28 @@ export type RemoteCommandAction =
   | 'play_index'
   | 'add'
   | 'remove';
+
+/**
+ * Neue eigene Play-Session aufmachen (PROTOCOL.md v1.3). Das Relay generiert
+ * die sessionId und antwortet mit welcome für die neue Session; läuft lokal
+ * gerade Wiedergabe, übernimmt sie damit die neue Session (impliziter
+ * Takeover im welcome-Handling).
+ */
+export function createSession(): void {
+  sessionWelcomeMode = 'create';
+  if (!send({ type: 'session_create' })) sessionWelcomeMode = null;
+}
+
+/**
+ * Auf eine andere Play-Session des Users umschalten (PROTOCOL.md v1.3), um
+ * sie anzusehen, zu steuern oder zu übernehmen. Bloßes Umschalten klaut
+ * keine Ownership — erst lokales Play (implizit) oder ein expliziter
+ * Takeover/Resume übernimmt die Session.
+ */
+export function switchSession(sessionId: string): void {
+  sessionWelcomeMode = 'switch';
+  if (!send({ type: 'session_switch', sessionId })) sessionWelcomeMode = null;
+}
 
 /**
  * Fernbefehl an den Owner weiterleiten lassen (PROTOCOL.md: command wird vom
@@ -365,17 +403,38 @@ function handleMessage(raw: string): void {
   }
 
   switch (msg.type) {
-    case 'welcome':
+    case 'welcome': {
+      // welcome kommt auf hello (Reconnect), session_create und session_switch
+      // (PROTOCOL.md v1.3) — die sessionId der abonnierten Session übernehmen.
+      if (typeof msg.sessionId === 'string') {
+        liveSyncStore.getState().setSessionId(msg.sessionId);
+      }
+      if (Array.isArray(msg.sessions)) {
+        liveSyncStore.getState().setSessions(msg.sessions);
+      }
+      const welcomeMode = sessionWelcomeMode;
+      sessionWelcomeMode = null;
+      applyGroupState(msg.group as LiveSyncGroupState);
+      // Wiederaufnahme nach stummem Socket-Tod: Play wurde gedrückt, während
+      // die Verbindung tot war — Takeover jetzt nachholen. Gleiches gilt nach
+      // session_create: die laufende lokale Wiedergabe füllt die neue Session.
+      // Nach session_switch bewusst NICHT (siehe switchSession).
+      if (
+        playerStore.getState().playbackState === 'playing' &&
+        welcomeMode !== 'switch'
+      ) {
+        maybeRequestImplicitTakeover();
+      }
+      break;
+    }
     case 'state':
-      if (msg.type === 'welcome') {
-        applyGroupState(msg.group as LiveSyncGroupState);
-        // Wiederaufnahme nach stummem Socket-Tod: Play wurde gedrückt, während
-        // die Verbindung tot war — Takeover jetzt nachholen.
-        if (playerStore.getState().playbackState === 'playing') {
-          maybeRequestImplicitTakeover();
-        }
-      } else {
-        applyStateMessage(msg);
+      applyStateMessage(msg);
+      break;
+    case 'sessions':
+      // Übersicht aller Sessions des Users (PROTOCOL.md v1.3), z.B. für die
+      // Session-Auswahl eines dritten Geräts.
+      if (Array.isArray(msg.sessions)) {
+        liveSyncStore.getState().setSessions(msg.sessions);
       }
       break;
     case 'takeover_granted': {
@@ -529,11 +588,15 @@ export async function connect(): Promise<void> {
       console.log('[LiveSync] Connected to relay');
       liveSyncStore.getState().setConnected(true);
       lastSentQueueKey = null;
+      sessionWelcomeMode = null;
+      // sessionId: zuletzt genutzte Session des Geräts (PROTOCOL.md v1.3);
+      // kennt das Relay sie nicht mehr, fällt es auf "default" zurück.
       send({
         type: 'hello',
         credential,
         deviceId,
         deviceName: deviceLabel,
+        sessionId: liveSyncStore.getState().sessionId,
       });
       startTimers();
     };
