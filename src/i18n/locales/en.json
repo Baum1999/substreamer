@@ -1186,5 +1186,13 @@
   "liveSyncVolume": "Volume",
   "liveSyncQueue": "Queue",
   "liveSyncHandoff": "Play here",
-  "liveSyncOwnerBadge": "Playing"
+  "liveSyncOwnerBadge": "Playing",
+  "liveSyncSessionsTitle": "Play sessions",
+  "liveSyncSharedSession": "Shared session",
+  "liveSyncSessionLabel": "Session {{number}}",
+  "liveSyncSessionHint": "Tap a session to view and control it, take it over from there",
+  "liveSyncSessionOwner": "Playing on {{device}}",
+  "liveSyncSessionIdle": "Nobody is playing",
+  "liveSyncNewSession": "New session",
+  "liveSyncNewSessionHint": "Play your own music, separately from the shared session"
 }

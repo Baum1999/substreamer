@@ -30,6 +30,7 @@ import { ShuffleButton } from '@/components/ShuffleButton';
 import { ShuffleOverlay } from '@/components/ShuffleOverlay';
 import { SkipIntervalButton } from '@/components/SkipIntervalButton';
 import { SleepTimerButton } from '@/components/SleepTimerButton';
+import { LiveSyncSessionButton } from '@/components/livesync/LiveSyncSessionButton';
 import { SleepTimerCapsule } from '@/components/SleepTimerCapsule';
 import { PlaybackSourceBadge } from '@/components/PlaybackSourceBadge';
 import { PlayerModeContent, type PlayerMode } from '@/components/player/PlayerModeContent';
@@ -475,6 +476,7 @@ const PlaybackControls = memo(function PlaybackControls({
       <View style={styles.secondaryControls}>
         <View style={[styles.controlSideLeft, styles.secondaryLeftInset]}>
           {showSleepTimer && <SleepTimerButton />}
+          <LiveSyncSessionButton />
         </View>
         <View style={[styles.secondaryCenter, styles.secondaryCenterRow]}>
           {showSkipInterval && <SkipIntervalButton direction="backward" size={32} />}

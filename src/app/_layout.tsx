@@ -54,6 +54,7 @@ import { BackgroundPlaybackPromptModal } from '../components/BackgroundPlaybackP
 import { SetRatingSheet } from '../components/SetRatingSheet';
 import { SleepTimerSheet } from '../components/SleepTimerSheet';
 import { LiveSyncSessionSheet } from '../components/livesync/LiveSyncSessionSheet';
+import { LiveSyncSessionPickerSheet } from '../components/livesync/LiveSyncSessionPickerSheet';
 import { PlaybackToast } from '../components/PlaybackToast';
 import { ProcessingOverlay } from '../components/ProcessingOverlay';
 import { useDownloadBackgroundNotification } from '../hooks/useDownloadBackgroundNotification';
@@ -920,6 +921,9 @@ export default function RootLayout() {
 
       {/* Global sleep timer sheet driven by sleepTimerStore */}
       <SleepTimerSheet />
+
+      {/* Global live-sync session picker driven by liveSyncSessionPickerStore */}
+      <LiveSyncSessionPickerSheet />
 
       {/* Global audio route / cast picker driven by useRoutePickerStore */}
       <RoutePickerSheet />

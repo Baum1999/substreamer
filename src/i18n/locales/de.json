@@ -1041,5 +1041,13 @@
   "liveSyncVolume": "Lautstärke",
   "liveSyncQueue": "Warteschlange",
   "liveSyncHandoff": "Hier abspielen",
-  "liveSyncOwnerBadge": "Spielt gerade"
+  "liveSyncOwnerBadge": "Spielt gerade",
+  "liveSyncSessionsTitle": "Play-Sessions",
+  "liveSyncSharedSession": "Gemeinsame Session",
+  "liveSyncSessionLabel": "Session {{number}}",
+  "liveSyncSessionHint": "Session antippen, um sie anzuzeigen und zu steuern; von dort \u00fcbernehmbar",
+  "liveSyncSessionOwner": "Spielt auf {{device}}",
+  "liveSyncSessionIdle": "Niemand spielt gerade",
+  "liveSyncNewSession": "Neue Session",
+  "liveSyncNewSessionHint": "Eigene Musik abspielen, getrennt von der gemeinsamen Session"
 }
