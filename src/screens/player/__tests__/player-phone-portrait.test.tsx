@@ -159,6 +159,16 @@ jest.mock('@/components/EmptyState', () => {
   return { EmptyState: ({ title }: { title: string }) => <Text>{title}</Text> };
 });
 
+// Live-Sync-Spiegel im Empty-State-Zweig: Hook-Rückgabe pro Test steuerbar.
+let mockRemoteMirrorActive = false;
+jest.mock('@/components/livesync/LiveSyncRemotePlayer', () => ({
+  useRemoteMirrorActive: () => mockRemoteMirrorActive,
+  LiveSyncRemotePlayer: () => {
+    const { View } = require('react-native');
+    return <View testID="live-sync-mirror" />;
+  },
+}));
+
 jest.mock('@/components/AlbumInfoContent', () => {
   const { Text } = require('react-native');
   return { AlbumInfoContent: () => <Text>AlbumInfoContent</Text> };
@@ -266,6 +276,7 @@ const MOCK_QUEUE: Child[] = [
 
 beforeEach(() => {
   fetchLyrics.mockClear();
+  mockRemoteMirrorActive = false;
   appStateStore.setState({ isActive: true });
   playerStore.setState({
     currentTrack: MOCK_TRACK,
@@ -286,6 +297,14 @@ describe('PlayerPhonePortrait', () => {
     playerStore.setState({ currentTrack: null });
     const { getByText } = render(<PlayerPhonePortrait />);
     expect(getByText('Nothing Playing')).toBeTruthy();
+  });
+
+  it('mirrors the remote session instead of the empty state when another device plays', () => {
+    playerStore.setState({ currentTrack: null });
+    mockRemoteMirrorActive = true;
+    const { getByTestId, queryByText } = render(<PlayerPhonePortrait />);
+    expect(getByTestId('live-sync-mirror')).toBeTruthy();
+    expect(queryByText('Nothing Playing')).toBeNull();
   });
 
   it('renders player content by default (player tab)', () => {

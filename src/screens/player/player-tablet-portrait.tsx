@@ -31,6 +31,10 @@ import { ShuffleOverlay } from '@/components/ShuffleOverlay';
 import { SkipIntervalButton } from '@/components/SkipIntervalButton';
 import { SleepTimerButton } from '@/components/SleepTimerButton';
 import { LiveSyncSessionButton } from '@/components/livesync/LiveSyncSessionButton';
+import {
+  LiveSyncRemotePlayer,
+  useRemoteMirrorActive,
+} from '@/components/livesync/LiveSyncRemotePlayer';
 import { SleepTimerCapsule } from '@/components/SleepTimerCapsule';
 import { PlaybackSourceBadge } from '@/components/PlaybackSourceBadge';
 import { PlayerModeContent, type PlayerMode } from '@/components/player/PlayerModeContent';
@@ -79,6 +83,7 @@ export function PlayerTabletPortrait() {
   const { height: screenH, width: screenW } = useWindowDimensions();
 
   const currentTrack = playerStore((s) => s.currentTrack);
+  const remoteMirrorActive = useRemoteMirrorActive();
   const songCoverArtId = useSongCoverArt(currentTrack);
   const currentTrackIndex = playerStore((s) => s.currentTrackIndex);
   const queue = playerStore((s) => s.queue);
@@ -176,6 +181,15 @@ export function PlayerTabletPortrait() {
   );
 
   if (!currentTrack) {
+    // Live Sync: Spielt ein anderes Gerät die abonnierte Session, spiegelt der
+    // Haupt-Player diese Session statt des EmptyState (Fernbedienung).
+    if (remoteMirrorActive) {
+      return (
+        <View style={[styles.container, { backgroundColor: colors.background }]}>
+          <LiveSyncRemotePlayer />
+        </View>
+      );
+    }
     return (
       <View style={[styles.container, { backgroundColor: colors.background }]}>
         <EmptyState
