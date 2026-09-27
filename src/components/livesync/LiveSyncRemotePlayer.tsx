@@ -6,6 +6,7 @@ import { useTranslation } from 'react-i18next';
 import { CachedImage } from '../CachedImage';
 import { MarqueeText } from '../MarqueeText';
 import { PlayerProgressBar } from '../PlayerProgressBar';
+import { CastButton } from '../RoutePicker';
 import { useRemoteSongMeta } from '../../hooks/useRemoteSongMeta';
 import { useSongCoverArt } from '../../hooks/useSongCoverArt';
 import { useTheme } from '../../hooks/useTheme';
@@ -14,7 +15,6 @@ import {
   sendCommand,
 } from '../../services/liveSyncService';
 import { liveSyncStore, DEFAULT_SESSION_ID } from '../../store/liveSyncStore';
-import { LiveSyncSessionButton } from './LiveSyncSessionButton';
 
 const HERO_PADDING = 32;
 const HERO_COVER_SIZE = 600;
@@ -29,7 +29,7 @@ const HERO_COVER_SIZE = 600;
  * aufgemacht, verdrängt der Spiegel auch den lokalen Player-State
  * (useRemoteMirrorPrimary); sonst greift er nur im leeren Player.
  * Transport/Seek gehen als command an den Owner (PROTOCOL.md), Takeover,
- * Handoff und Queue weiter über das Session-Sheet (LiveSyncSessionButton).
+ * Handoff und Queue weiter über das Session-Sheet im Route-Picker (CastButton).
  */
 
 /**
@@ -189,7 +189,7 @@ export const LiveSyncRemotePlayer = memo(function LiveSyncRemotePlayer() {
         </Pressable>
       </View>
 
-      <LiveSyncSessionButton />
+      <CastButton />
     </View>
   );
 });

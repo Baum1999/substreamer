@@ -93,9 +93,9 @@ jest.mock('../PlayerProgressBar', () => {
   };
 });
 
-jest.mock('../livesync/LiveSyncSessionButton', () => {
+jest.mock('../RoutePicker', () => {
   const { View } = require('react-native');
-  return { LiveSyncSessionButton: () => <View testID="session-button" /> };
+  return { CastButton: () => <View testID="cast-button" /> };
 });
 
 // Muss nach den Mocks importiert werden
@@ -139,11 +139,13 @@ beforeEach(() => {
 
 describe('LiveSyncRemotePlayer', () => {
   it('renders mirrored track info with the owning device', () => {
-    const { getByText } = render(<LiveSyncRemotePlayer />);
+    const { getByText, getByTestId } = render(<LiveSyncRemotePlayer />);
 
     expect(getByText('Remote Song')).toBeTruthy();
     expect(getByText('Remote Artist')).toBeTruthy();
     expect(getByText('Playing on Wohnzimmer')).toBeTruthy();
+    // Session-Zugang über den CastButton (öffnet das Route-Picker-Sheet).
+    expect(getByTestId('cast-button')).toBeTruthy();
   });
 
   it('renders nothing without an active remote session', () => {
