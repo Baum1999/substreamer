@@ -38,6 +38,38 @@ export const SYSTEM_ROUTE_ACTIVE_LOCAL_SUBTITLE =
 /** Local-row subtitle while a lib-managed cast route (Chromecast) is active. */
 export const CAST_ACTIVE_LOCAL_SUBTITLE = 'Tap to switch back here';
 
+/**
+ * "via X, Y"-Suffix für Zeilen, deren Ziel über weitere Geräte erreichbar
+ * ist (LiveSync Route-Sharing) — leer, wenn dieses Gerät allein es sieht.
+ */
+export function viaDevicesSuffix(deviceNames: string[]): string {
+  if (deviceNames.length === 0) return '';
+  return ` • via ${deviceNames.join(', ')}`;
+}
+
+/**
+ * Subtitle einer reinen Anzeige-Zeile: Ziel, das nur Peers sehen. Protokoll +
+ * Modell wie rowSubtitle, plus über welche Geräte es erreichbar ist.
+ */
+export function displayRowSubtitle(
+  route: { protocol: string; modelName: string },
+  viaDeviceNames: string[],
+): string {
+  const bits: string[] = [];
+  if (route.protocol === 'bluetooth') {
+    bits.push('Bluetooth');
+  } else if (route.protocol === 'airplay') {
+    bits.push('AirPlay');
+  } else if (route.protocol === 'chromecast') {
+    bits.push('Chromecast');
+  } else {
+    bits.push(route.protocol);
+  }
+  if (route.modelName.length > 0) bits.push(route.modelName);
+  const suffix = viaDevicesSuffix(viaDeviceNames);
+  return `${bits.join(' • ')}${suffix}`;
+}
+
 /** Friendly name for the local device row. */
 export function localRouteDisplayName(): string {
   return localDeviceLabel;

@@ -34,6 +34,7 @@ import { RoutePickerSheet } from '../RoutePickerSheet';
 import { useRoutePickerStore } from '../useRoutePickerStore';
 import {
   liveSyncStore,
+  type LiveSyncGroupState,
   type LiveSyncSessionSummary,
 } from '../../../store/liveSyncStore';
 
@@ -222,5 +223,82 @@ describe('RoutePickerSheet play-sessions section', () => {
     expect(liveSyncService.switchSession).not.toHaveBeenCalled();
     expect(liveSyncService.createSession).not.toHaveBeenCalled();
     await flush();
+  });
+});
+
+describe('RoutePickerSheet: peer hardware routes (v2.2)', () => {
+  const jblRoute = { name: 'JBL Flip', modelName: '', protocol: 'bluetooth', isActive: true };
+
+  beforeEach(() => {
+    act(() => useRoutePickerStore.getState().close());
+    liveSyncStore.setState({ peerRoutes: {}, group: null });
+    rnqp.__cast?.reset?.();
+  });
+
+  it('zeigt ein von zwei peers gemeldetes ziel als EINE zeile mit via-geraeten', async () => {
+    liveSyncStore.setState({
+      peerRoutes: {
+        'peer-b': [jblRoute],
+        'peer-c': [jblRoute],
+      },
+      group: {
+        devices: [
+          { deviceId: 'peer-b', deviceName: 'iPad' },
+          { deviceId: 'peer-c', deviceName: 'Fairphone' },
+        ],
+      } as LiveSyncGroupState,
+    });
+    act(() => useRoutePickerStore.getState().open());
+    render(<RoutePickerSheet />);
+    const rows = screen.getAllByTestId('route-row-peer-JBL Flip');
+    expect(rows).toHaveLength(1);
+    expect(screen.getByText('Bluetooth • via iPad, Fairphone')).toBeTruthy();
+    await flush();
+  });
+
+  it('rendert keine peer-zeilen, wenn kein peer routes meldet', async () => {
+    act(() => useRoutePickerStore.getState().open());
+    render(<RoutePickerSheet />);
+    expect(screen.queryAllByTestId(/route-row-peer-/)).toHaveLength(0);
+    await flush();
+  });
+
+  it('haengt die via-geraete an die eigene receiver-zeile, wenn ein peer dasselbe ziel sieht', async () => {
+    const originalUseCast = rnqp.useCast;
+    rnqp.useCast = () => ({
+      route: { castProtocol: 'local', name: '', receiverId: '' },
+      receivers: [
+        {
+          id: 'chromecast:abc',
+          castProtocol: 'chromecast',
+          name: 'Living Room',
+          iconHint: 'speaker',
+          capabilities: {},
+          protocolVersion: '',
+          modelName: 'Google Home',
+        },
+      ],
+      isDiscovering: true,
+      permission: 'granted',
+      isAvailable: true,
+    });
+    liveSyncStore.setState({
+      peerRoutes: {
+        'peer-b': [{ name: 'Living Room', modelName: 'Google Home', protocol: 'chromecast', isActive: false }],
+      },
+      group: { devices: [{ deviceId: 'peer-b', deviceName: 'iPad' }] } as LiveSyncGroupState,
+    });
+
+    try {
+      act(() => useRoutePickerStore.getState().open());
+      render(<RoutePickerSheet />);
+      expect(screen.getAllByTestId('route-row-chromecast:abc')).toHaveLength(1);
+      expect(screen.getByText('Chromecast • Google Home • via iPad')).toBeTruthy();
+      // und keine zusaetzliche peer-zeile fuer dasselbe ziel
+      expect(screen.queryAllByTestId('route-row-peer-Living Room')).toHaveLength(0);
+      await flush();
+    } finally {
+      rnqp.useCast = originalUseCast;
+    }
   });
 });

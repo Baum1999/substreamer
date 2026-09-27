@@ -115,6 +115,29 @@ const trackPlayer = {
   },
 };
 
+// --- CastManager + Cast: passive route surface (used by LiveSync route sharing) ---
+const castListeners = {};
+function makeCastSub(name) {
+  return (cb) => {
+    (castListeners[name] = castListeners[name] || []).push(cb);
+    return () => {
+      castListeners[name] = castListeners[name].filter((c) => c !== cb);
+    };
+  };
+}
+let castRouteState = { castProtocol: 'local', receiverId: '', name: '', iconHint: 'phone', protocolVersion: '' };
+let castReceiversState = [];
+let castAudioRouteState = { kind: 'speaker', name: '', identifier: '', isExternal: false, isSystemManaged: true };
+
+const castManager = {
+  getCurrentAudioRoute: jest.fn(() => castAudioRouteState),
+  // Native replays the current route synchronously on subscribe.
+  onAudioRouteChange: (cb) => {
+    cb(castAudioRouteState);
+    return makeCastSub('castAudioRoute')(cb);
+  },
+};
+
 const cast = {
   getSupportedProtocols: jest.fn(() => ['local']),
   isCastAvailable: jest.fn(() => false),
@@ -126,6 +149,19 @@ const cast = {
   getLocalNetworkPermissionState: jest.fn(() => 'granted'),
   requestLocalNetworkPermission: jest.fn(() => Promise.resolve('granted')),
   CastErrorCodes: { CONNECT_FAILED: 'cast_connect_failed', AUTH_REQUIRED: 'cast_auth_required' },
+  getReceivers: jest.fn(() => castReceiversState),
+  getCurrentRoute: jest.fn(() => castRouteState),
+  // Native replays the current snapshot synchronously on subscribe.
+  addRouteListener: (cb) => {
+    cb(castRouteState);
+    const unsub = makeCastSub('castRoute')(cb);
+    return { remove: unsub };
+  },
+  addReceiversListener: (cb) => {
+    cb(castReceiversState);
+    const unsub = makeCastSub('castReceivers')(cb);
+    return { remove: unsub };
+  },
 };
 
 // --- Equalizer: stateful mock so UI + service wrappers behave realistically ---
@@ -222,7 +258,7 @@ module.exports = {
   }),
   __equalizer: equalizer,
   getVisualizer: jest.fn(() => ({})),
-  getCastManager: jest.fn(() => ({})),
+  getCastManager: jest.fn(() => castManager),
   Cast: cast,
   // hooks
   useProgress: () => ({ position: 0, duration: 0, buffered: 0 }),
@@ -241,6 +277,30 @@ module.exports = {
   }),
   // test helpers
   __trackPlayer: trackPlayer,
+  __cast: {
+    setRoute: (route) => {
+      castRouteState = route;
+      (castListeners['castRoute'] || []).forEach((cb) => cb(route));
+    },
+    setReceivers: (receivers) => {
+      castReceiversState = receivers;
+      (castListeners['castReceivers'] || []).forEach((cb) => cb(receivers));
+    },
+    setAudioRoute: (route) => {
+      castAudioRouteState = route;
+      (castListeners['castAudioRoute'] || []).forEach((cb) => cb(route));
+    },
+    reset: () => {
+      for (const k of Object.keys(castListeners)) delete castListeners[k];
+      castRouteState = { castProtocol: 'local', receiverId: '', name: '', iconHint: 'phone', protocolVersion: '' };
+      castReceiversState = [];
+      castAudioRouteState = { kind: 'speaker', name: '', identifier: '', isExternal: false, isSystemManaged: true };
+      for (const key of Object.keys(cast)) {
+        if (typeof cast[key]?.mockClear === 'function') cast[key].mockClear();
+      }
+      castManager.getCurrentAudioRoute.mockClear();
+    },
+  },
   __emit: (name, ...args) => {
     (listeners[name] || []).forEach((cb) => cb(...args));
   },

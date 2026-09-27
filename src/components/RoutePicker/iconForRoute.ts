@@ -34,6 +34,23 @@ export function iconForCastProtocol(castProtocol: CastProtocol): RouteIconName {
   }
 }
 
+/**
+ * Glyph für eine reine Anzeige-Zeile: Ziel, das nur Peers sehen (LiveSync
+ * Route-Sharing). Bluetooth ist kein CastReceiver, hat also eigenen Glyph.
+ */
+export function iconForHardwareRoute(route: { protocol: string; isActive: boolean }): RouteIconName {
+  switch (route.protocol) {
+    case 'bluetooth':
+      return 'bluetooth';
+    case 'airplay':
+      return 'cast-audio';
+    case 'chromecast':
+      return route.isActive ? 'cast-connected' : 'cast';
+    default:
+      return 'cast';
+  }
+}
+
 /** Glyph for the SYSTEM audio route — what the CastButton shows with no cast session. */
 export function iconForAudioRoute(route: AudioRoute): RouteIconName {
   switch (route.kind) {

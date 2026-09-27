@@ -5,14 +5,21 @@ import { Linking, Platform, Pressable, StyleSheet, Text, View } from 'react-nati
 import { Cast, useAudioRoute } from 'react-native-queue-player';
 import { useTranslation } from 'react-i18next';
 
-import { BottomSheet } from '../BottomSheet';
 import { createSession, switchSession } from '../../services/liveSyncService';
+import { deviceIdentityStore } from '../../store/deviceIdentityStore';
 import { DEFAULT_SESSION_ID, liveSyncStore } from '../../store/liveSyncStore';
+import { audioRouteToHardwareRoute, hardwareRouteKey } from '../../utils/hardwareRoutes';
+import { BottomSheet } from '../BottomSheet';
 import {
   CAST_ACTIVE_LOCAL_SUBTITLE,
   SHEET_TITLE,
   SYSTEM_ROUTE_ACTIVE_LOCAL_SUBTITLE,
+  displayRowSubtitle,
+  rowSubtitle,
+  viaDevicesSuffix,
 } from './copy';
+import { type DisplayOnlyRoute, mergeHardwareRoutes } from './hardwareRouteMerge';
+import { iconForHardwareRoute } from './iconForRoute';
 import { RouteRow } from './RouteRow';
 import { type RouteInfo, type RoutePickerTheme } from './types';
 import { useRouteDiscovery } from './useRouteDiscovery';
@@ -88,6 +95,32 @@ function RoutePickerContent({ theme: t, onClose }: { theme: RoutePickerTheme; on
     : discoveredRoutes;
   const showSearching = state === 'scanning' && discoveredRoutes.length === 0;
 
+  // LiveSync Route-Sharing (PROTOCOL.md v2.2): Dasselbe physische Ziel, das
+  // auch Peers sehen, wird zu EINER Zeile zusammengeführt statt pro Peer
+  // einer — die Zeile zeigt, über welche Geräte das Ziel erreichbar ist.
+  const peerRoutes = liveSyncStore((s) => s.peerRoutes);
+  const group = liveSyncStore((s) => s.group);
+  const merged = useMemo(() => {
+    const deviceNames = new Map(group?.devices.map((d) => [d.deviceId, d.deviceName]));
+    const peers = Object.entries(peerRoutes).map(([deviceId, routes]) => ({
+      deviceId,
+      deviceName: deviceNames.get(deviceId) ?? deviceId,
+      routes,
+    }));
+    return mergeHardwareRoutes({
+      ownRoutes: discoveredRoutes,
+      peers,
+      ownAudioRoute: audioRouteToHardwareRoute(audioRoute),
+      ownDeviceLabel: deviceIdentityStore.getState().deviceLabel,
+    });
+  }, [discoveredRoutes, peerRoutes, group, audioRoute]);
+
+  const viaNamesFor = useCallback(
+    (route: RouteInfo): string[] =>
+      route.protocol === 'local' ? [] : (merged.viaByOwnKey[hardwareRouteKey(route)] ?? []),
+    [merged],
+  );
+
   const handleConnect = useCallback(
     (id: string, password?: string) => {
       connect(id, password)
@@ -120,19 +153,28 @@ function RoutePickerContent({ theme: t, onClose }: { theme: RoutePickerTheme; on
         <Text style={[styles.headerKicker, { color: t.textSubtle }]}>{SHEET_TITLE}</Text>
       </View>
       <View>
-        {renderedRoutes.map((r, idx) => (
-          <View key={routeKey(r)}>
-            <RouteRow
-              route={r}
-              subtitleOverride={localSubtitleOverride(r, systemRouteActive)}
-              onConnect={handleConnect}
-              onDisconnect={() => void disconnect()}
-              theme={t}
-            />
-            {Platform.OS === 'ios' && idx === 0 && (
-              <SystemPickerRow theme={t} active={systemRouteActive} routeName={audioRoute.name} />
-            )}
-          </View>
+        {renderedRoutes.map((r, idx) => {
+          const viaNames = viaNamesFor(r);
+          const localOverride = localSubtitleOverride(r, systemRouteActive);
+          const viaOverride =
+            viaNames.length > 0 ? rowSubtitle(r) + viaDevicesSuffix(viaNames) : undefined;
+          return (
+            <View key={routeKey(r)}>
+              <RouteRow
+                route={r}
+                subtitleOverride={localOverride ?? viaOverride}
+                onConnect={handleConnect}
+                onDisconnect={() => void disconnect()}
+                theme={t}
+              />
+              {Platform.OS === 'ios' && idx === 0 && (
+                <SystemPickerRow theme={t} active={systemRouteActive} routeName={audioRoute.name} />
+              )}
+            </View>
+          );
+        })}
+        {merged.displayOnly.map((r) => (
+          <PeerRouteRow key={`peer-${r.protocol}-${r.name}`} route={r} theme={t} />
         ))}
       </View>
       {showSearching && (
@@ -305,8 +347,44 @@ function localSubtitleOverride(route: RouteInfo, systemRouteActive: boolean): st
   return undefined;
 }
 
-/** iOS-only delegate row: opens Apple's system route picker (AirPlay/BT/wired). */
-function SystemPickerRow({
+/**
+ * Reine Anzeige-Zeile: Ziel, das nur Peer-Geräte sehen. Kein Connect — dieses
+ * Gerät hat dazu keinen lokalen Receiver-Pfad (automatischer Wechsel über den
+ * Pfad eines Peers ist ein späterer Schritt). Zeigt, über welche Geräte das
+ * Ziel erreichbar ist und ob dort gerade abgespielt wird.
+ */
+function PeerRouteRow({ route, theme: t }: { route: DisplayOnlyRoute; theme: RoutePickerTheme }) {
+  return (
+    <View
+      testID={`route-row-peer-${route.name}`}
+      style={[styles.row, { borderBottomColor: t.border }]}
+      accessibilityLabel={`${route.name}. Available via ${route.viaDeviceNames.join(', ')}`}
+    >
+      <View style={[styles.iconBox, { backgroundColor: t.surface }]}>
+        <MaterialCommunityIcons
+          name={iconForHardwareRoute(route)}
+          size={22}
+          color={route.isActive ? t.accent : t.text}
+        />
+      </View>
+      <View style={styles.labelStack}>
+        <Text style={{ color: t.text, fontSize: 15, fontWeight: '600' }} numberOfLines={1}>
+          {route.name}
+        </Text>
+        <Text style={{ color: t.textSubtle, fontSize: 12 }} numberOfLines={1}>
+          {displayRowSubtitle(route, route.viaDeviceNames)}
+        </Text>
+      </View>
+      <View style={styles.accessory}>
+        {route.isActive && (
+          <MaterialCommunityIcons name="check-circle" size={20} color={t.activeIndicator} />
+        )}
+      </View>
+    </View>
+  );
+}
+
+/** iOS-only delegate row: opens Apple's system route picker (AirPlay/BT/wired). */function SystemPickerRow({
   theme,
   active,
   routeName,
