@@ -11,22 +11,30 @@
  * mit switchSession() schaltet man — z.B. von einem dritten Gerät — zwischen
  * den Sessions des Users um, um sie getrennt anzuzeigen/zu steuern.
  *
+ * Ab v2.2 teilt jedes Gerät außerdem seine sichtbaren Hardware-Ausgabe-
+ * routen (routes-Nachricht), damit das RoutePicker dasselbe physische Ziel
+ * nur einmal zeigt, egal über welche Peer-Geräte es erreichbar ist.
+ *
  * Spieler-Anbindung: playerService registriert seine Steuerfunktionen per
  * registerPlayerControls() (Import-Richtung bewusst nur playerService →
  * hier, kein zirkulärer Import).
  */
 
 import * as ExpoCrypto from 'expo-crypto';
+import { Cast, getCastManager } from 'react-native-queue-player';
+import type { AudioRoute, CastReceiver, CastRoute } from 'react-native-queue-player';
 
 import { authStore } from '../store/authStore';
 import { deviceIdentityStore } from '../store/deviceIdentityStore';
 import {
   DEFAULT_SESSION_ID,
   liveSyncStore,
+  type HardwareRoute,
   type LiveSyncGroupState,
 } from '../store/liveSyncStore';
 import { playerStore } from '../store/playerStore';
 import { fireAndForget } from '../utils/fireAndForget';
+import { audioRouteToHardwareRoute, hardwareRouteKey } from '../utils/hardwareRoutes';
 import { getApi, normalizeServerUrl } from './subsonicService';
 import type { Child } from './subsonicService';
 
@@ -54,6 +62,95 @@ export interface LiveSyncPlayerControls {
 }
 
 let playerControls: LiveSyncPlayerControls | null = null;
+
+// --- Eigene Hardware-Routes (PROTOCOL.md v2.2): lokale Sicht + Teilen ---
+
+let hardwareWatcherDisposers: Array<() => void> = [];
+let discoveredReceivers: CastReceiver[] = [];
+let activeCastRoute: CastRoute | null = null;
+let activeAudioRoute: AudioRoute | null = null;
+/** Zuletzt gesendete routes-Liste (JSON) — Dirty-Flag wie lastSentQueueKey. */
+let lastSentRoutesKey: string | null = null;
+
+/**
+ * Aktuell sichtbare Hardware-Routes: aktive OS-Route + entdeckte Receiver.
+ * Eigene Liste verdichten: Die aktive OS-Route kann dasselbe Ziel sein wie
+ * ein entdeckter Receiver — gleicher Match-Schlüssel wie beim Empfänger.
+ */
+function collectHardwareRoutes(): HardwareRoute[] {
+  const byKey = new Map<string, HardwareRoute>();
+  const push = (route: HardwareRoute): void => {
+    const key = hardwareRouteKey(route);
+    const existing = byKey.get(key);
+    if (existing) existing.isActive = existing.isActive || route.isActive;
+    else byKey.set(key, route);
+  };
+  const audio = audioRouteToHardwareRoute(activeAudioRoute);
+  if (audio) push(audio);
+  for (const receiver of discoveredReceivers) {
+    push({
+      name: receiver.name,
+      modelName: receiver.modelName,
+      protocol: receiver.castProtocol,
+      isActive: activeCastRoute?.receiverId === receiver.id,
+    });
+  }
+  return [...byKey.values()];
+}
+
+/**
+ * routes-Nachricht senden (PROTOCOL.md v2.2). Dirty-Flag verhindert Spam bei
+ * periodischen state-Broadcasts; force nach welcome/Device-Wechsel, damit
+ * Neu-Beitritte den aktuellen Stand erfahren.
+ */
+function publishHardwareRoutes(force = false): void {
+  if (!isConnected()) return;
+  const routes = collectHardwareRoutes();
+  const key = JSON.stringify(routes);
+  if (!force && key === lastSentRoutesKey) return;
+  if (!send({ type: 'routes', routes })) return;
+  lastSentRoutesKey = key;
+}
+
+/**
+ * Passiv die lokale Sicht verfolgen (Push-Events von RNQP, kein Scanning —
+ * Discovery läuft nur, während das RoutePickerSheet offen ist, und genau dann
+ * melden wir auch die entdeckten Receiver). Idempotent, einmalig registriert.
+ */
+function ensureHardwareRoutesWatcher(): void {
+  if (hardwareWatcherDisposers.length > 0) return;
+  try {
+    const manager = getCastManager();
+    discoveredReceivers = Cast.getReceivers();
+    activeCastRoute = Cast.getCurrentRoute();
+    activeAudioRoute = manager.getCurrentAudioRoute();
+    const receiversSub = Cast.addReceiversListener((receivers) => {
+      discoveredReceivers = receivers;
+      publishHardwareRoutes();
+    });
+    const routeSub = Cast.addRouteListener((route) => {
+      activeCastRoute = route;
+      publishHardwareRoutes();
+    });
+    const audioUnsub = manager.onAudioRouteChange((route) => {
+      activeAudioRoute = route;
+      publishHardwareRoutes();
+    });
+    hardwareWatcherDisposers = [
+      () => receiversSub.remove(),
+      () => routeSub.remove(),
+      audioUnsub,
+    ];
+  } catch {
+    // Cast-Modul nicht verfügbar (kein Natives, z.B. JS-Only-Umgebung) —
+    // dann nimmt dieses Gerät am Route-Austausch nicht teil.
+  }
+}
+
+/** Peer-Routes von Geräten entfernen, die die Session verlassen haben. */
+function prunePeerRoutes(devices: { deviceId: string }[]): void {
+  liveSyncStore.getState().prunePeerRoutes(devices.map((d) => d.deviceId));
+}
 
 let ws: WebSocket | null = null;
 let reconnectAttempt = 0;
@@ -140,6 +237,8 @@ function applyGroupState(group: LiveSyncGroupState): void {
   epoch = group.epoch;
   setOwnerState(group.activeDeviceId === deviceIdentityStore.getState().deviceId);
   liveSyncStore.getState().setGroup(group);
+  prunePeerRoutes(group.devices);
+  publishHardwareRoutes();
 }
 
 /**
@@ -415,6 +514,9 @@ function handleMessage(raw: string): void {
       const welcomeMode = sessionWelcomeMode;
       sessionWelcomeMode = null;
       applyGroupState(msg.group as LiveSyncGroupState);
+      // Eigene routes nach jedem (Re-)Join frisch senden — das Relay
+      // persistiert sie nicht, Neu-Beitritte erfahren sie nur so (v2.2).
+      publishHardwareRoutes(true);
       // Wiederaufnahme nach stummem Socket-Tod: Play wurde gedrückt, während
       // die Verbindung tot war — Takeover jetzt nachholen. Gleiches gilt nach
       // session_create: die laufende lokale Wiedergabe füllt die neue Session.
@@ -430,11 +532,31 @@ function handleMessage(raw: string): void {
     case 'state':
       applyStateMessage(msg);
       break;
-    case 'sessions':
+    case 'sessions': {
       // Übersicht aller Sessions des Users (PROTOCOL.md v1.3), z.B. für die
       // Session-Auswahl eines dritten Geräts.
-      if (Array.isArray(msg.sessions)) {
-        liveSyncStore.getState().setSessions(msg.sessions);
+      if (!Array.isArray(msg.sessions)) break;
+      const store = liveSyncStore.getState();
+      // Beitritt/Abgang in UNSERER Session: eigene Routes neu senden, damit
+      // der Neu-Beitritt den aktuellen Stand sieht (v2.2).
+      const sessionDeviceIds = (summaries: unknown[]) =>
+        summaries
+          .map((s) => s as { sessionId?: string; devices?: { deviceId: string }[] })
+          .find((s) => s.sessionId === store.sessionId)
+          ?.devices?.map((d) => d.deviceId)
+          .sort()
+          .join(',');
+      const before = sessionDeviceIds(store.sessions);
+      const after = sessionDeviceIds(msg.sessions);
+      store.setSessions(msg.sessions);
+      if (before !== after) publishHardwareRoutes(true);
+      break;
+    }
+    case 'routes':
+      // Peer meldet seine sichtbaren Hardware-Routes (PROTOCOL.md v2.2).
+      // Letzte Nachricht je Gerät gewinnt; Prune beim nächsten state/welcome.
+      if (typeof msg.fromDeviceId === 'string' && Array.isArray(msg.routes)) {
+        liveSyncStore.getState().setPeerRoutes(msg.fromDeviceId, msg.routes);
       }
       break;
     case 'takeover_granted': {
@@ -629,6 +751,8 @@ export function disconnect(): void {
     ws = null;
   }
   liveSyncStore.getState().setConnected(false);
+  liveSyncStore.getState().clearPeerRoutes();
+  lastSentRoutesKey = null;
 }
 
 function scheduleReconnect(): void {
@@ -675,6 +799,7 @@ export function isConnected(): boolean {
 /** Service initialisieren (vom Bootstrap beim App-Start aufgerufen). */
 export function initLiveSyncService(): void {
   ensurePlayerWatcher();
+  ensureHardwareRoutesWatcher();
   if (liveSyncStore.getState().enabled) {
     void connect();
   }
@@ -687,6 +812,8 @@ export function cleanupLiveSyncService(): void {
     playerWatcherUnsubscribe();
     playerWatcherUnsubscribe = null;
   }
+  for (const dispose of hardwareWatcherDisposers) dispose();
+  hardwareWatcherDisposers = [];
   setOwnerState(false);
   console.log('[LiveSync] Service cleaned up');
 }

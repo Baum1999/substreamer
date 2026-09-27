@@ -33,6 +33,7 @@ const mockLiveSyncState = {
   isOwner: false,
   group: null as LiveSyncGroupState | null,
   sessions: [] as any[],
+  peerRoutes: {} as Record<string, any[]>,
   setEnabled: jest.fn((v: boolean) => {
     mockLiveSyncState.enabled = v;
   }),
@@ -50,6 +51,20 @@ const mockLiveSyncState = {
   }),
   setGroup: jest.fn((g: LiveSyncGroupState) => {
     mockLiveSyncState.group = g;
+  }),
+  setPeerRoutes: jest.fn((deviceId: string, routes: any[]) => {
+    mockLiveSyncState.peerRoutes = { ...mockLiveSyncState.peerRoutes, [deviceId]: routes };
+  }),
+  prunePeerRoutes: jest.fn((knownDeviceIds: string[]) => {
+    const known = new Set(knownDeviceIds);
+    const next: Record<string, any[]> = {};
+    for (const [deviceId, routes] of Object.entries(mockLiveSyncState.peerRoutes)) {
+      if (known.has(deviceId)) next[deviceId] = routes;
+    }
+    mockLiveSyncState.peerRoutes = next;
+  }),
+  clearPeerRoutes: jest.fn(() => {
+    mockLiveSyncState.peerRoutes = {};
   }),
   reset: jest.fn(() => {}),
 };
@@ -142,6 +157,7 @@ beforeEach(() => {
   mockApi = null;
   mockLiveSyncState.sessionId = 'default';
   mockLiveSyncState.sessions = [];
+  mockLiveSyncState.peerRoutes = {};
   // Cross-Test-Leak verhindern: Tests duerfen den Player-Zustand mutieren.
   mockPlayerState.playbackState = 'playing';
   mockPlayerState.currentTrack = { id: 'track-42' } as any;
@@ -730,5 +746,226 @@ describe('liveSyncService multi-sessions (v1.3)', () => {
     await service.connect(); // socket nicht geoeffnet
     service.createSession();
     expect(mockWs.sent.some((raw) => raw.includes('session_create'))).toBe(false);
+  });
+});
+
+describe('liveSyncService: hardware-routes (v2.2)', () => {
+  /**
+   * Verbindung aufbauen, watcher starten (init verbindet nur, wenn noetig).
+   * Muss innerhalb des Tests laufen — nach jest.resetModules() im beforeEach,
+   * damit der rnqp-Mock dieselbe Instanz ist wie die des frisch geladenen
+   * Service.
+   */
+  async function connectWithWatcher() {
+    await service.connect();
+    openSocket();
+    service.initLiveSyncService();
+    return require('react-native-queue-player');
+  }
+
+  it('empfaengt routes und legt sie je Peer im Store ab', async () => {
+    await connectWithWatcher();
+    receive({
+      type: 'routes',
+      fromDeviceId: 'peer-b',
+      routes: [{ name: 'JBL Flip', modelName: '', protocol: 'bluetooth', isActive: true }],
+    });
+    expect(mockLiveSyncState.setPeerRoutes).toHaveBeenCalledWith('peer-b', [
+      { name: 'JBL Flip', modelName: '', protocol: 'bluetooth', isActive: true },
+    ]);
+    expect(mockLiveSyncState.peerRoutes['peer-b']).toHaveLength(1);
+  });
+
+  it('sendet eigene routes nach welcome (force) und bei aenderung', async () => {
+    await connectWithWatcher();
+    // watcher-start hat einmal die leere Sicht gesendet — ab hier zaehlen
+    mockWs.sent.length = 0;
+
+    const rnqp = require('react-native-queue-player');
+    rnqp.__cast.setAudioRoute({
+      kind: 'bluetoothA2DP',
+      name: 'JBL Flip',
+      identifier: 'aa:bb:cc:dd:ee:ff',
+      isExternal: true,
+      isSystemManaged: true,
+    });
+    let sentRoutes = mockWs.sent.map((raw) => JSON.parse(raw)).filter((m) => m.type === 'routes');
+    expect(sentRoutes).toHaveLength(1);
+    expect(sentRoutes[0].routes).toEqual([
+      { name: 'JBL Flip', modelName: '', protocol: 'bluetooth', isActive: true },
+    ]);
+
+    receive({
+      type: 'welcome',
+      group: {
+        activeDeviceId: null,
+        epoch: 1,
+        trackId: null,
+        positionMs: 0,
+        positionServerTs: Date.now(),
+        isPlaying: false,
+        queue: null,
+        queueIndex: null,
+        devices: [],
+      },
+    });
+    // welcome sendet force (dirty-flag bewusst umgangen): Neu-Beitritte
+    // erfahren den Stand auch ohne lokale Aenderung
+    sentRoutes = mockWs.sent.map((raw) => JSON.parse(raw)).filter((m) => m.type === 'routes');
+    expect(sentRoutes).toHaveLength(2);
+    expect(sentRoutes[1].routes).toEqual([
+      { name: 'JBL Flip', modelName: '', protocol: 'bluetooth', isActive: true },
+    ]);
+
+    // Aenderung der Sicht -> erneutes Senden
+    rnqp.__cast.setReceivers([
+      {
+        id: 'chromecast:abc',
+        castProtocol: 'chromecast',
+        name: 'Living Room',
+        iconHint: 'speaker',
+        capabilities: {},
+        protocolVersion: '',
+        modelName: 'Google Home',
+      },
+    ]);
+    sentRoutes = mockWs.sent.map((raw) => JSON.parse(raw)).filter((m) => m.type === 'routes');
+    expect(sentRoutes).toHaveLength(3);
+    expect(sentRoutes[2].routes).toHaveLength(2);
+
+    // Unveraenderte Sicht -> kein weiteres Senden (dirty flag)
+    rnqp.__cast.setReceivers([
+      {
+        id: 'chromecast:abc',
+        castProtocol: 'chromecast',
+        name: 'Living Room',
+        iconHint: 'speaker',
+        capabilities: {},
+        protocolVersion: '',
+        modelName: 'Google Home',
+      },
+    ]);
+    sentRoutes = mockWs.sent.map((raw) => JSON.parse(raw)).filter((m) => m.type === 'routes');
+    expect(sentRoutes).toHaveLength(3);
+  });
+
+  it('receiver-isActive folgt der aktiven cast-route', async () => {
+    await connectWithWatcher();
+    const rnqp = require('react-native-queue-player');
+    rnqp.__cast.setReceivers([
+      {
+        id: 'chromecast:abc',
+        castProtocol: 'chromecast',
+        name: 'Living Room',
+        iconHint: 'speaker',
+        capabilities: {},
+        protocolVersion: '',
+        modelName: 'Google Home',
+      },
+    ]);
+    rnqp.__cast.setRoute({
+      castProtocol: 'chromecast',
+      receiverId: 'chromecast:abc',
+      name: 'Living Room',
+      iconHint: 'speaker',
+      protocolVersion: '',
+    });
+    const sentRoutes = mockWs.sent.map((raw) => JSON.parse(raw)).filter((m) => m.type === 'routes');
+    const last = sentRoutes[sentRoutes.length - 1];
+    expect(last.routes[0]).toEqual({
+      name: 'Living Room',
+      modelName: 'Google Home',
+      protocol: 'chromecast',
+      isActive: true,
+    });
+  });
+
+  it('sendet routes erneut, wenn ein geraet der session beitritt (sessions-diff)', async () => {
+    await connectWithWatcher();
+    const rnqp = require('react-native-queue-player');
+    rnqp.__cast.setAudioRoute({
+      kind: 'bluetoothA2DP',
+      name: 'JBL Flip',
+      identifier: '',
+      isExternal: true,
+      isSystemManaged: true,
+    });
+    receive({
+      type: 'welcome',
+      sessionId: 'default',
+      group: {
+        activeDeviceId: null,
+        epoch: 1,
+        trackId: null,
+        positionMs: 0,
+        positionServerTs: Date.now(),
+        isPlaying: false,
+        queue: null,
+        queueIndex: null,
+        devices: [{ deviceId: 'device-uuid-1', deviceName: 'Pixel 8', lastSeen: Date.now() }],
+      },
+      sessions: [
+        {
+          sessionId: 'default',
+          createdAt: 1,
+          activeDeviceId: null,
+          isPlaying: false,
+          trackId: null,
+          devices: [{ deviceId: 'device-uuid-1', deviceName: 'Pixel 8' }],
+        },
+      ],
+    });
+    const before = mockWs.sent.filter((raw) => raw.includes('"routes"')).length;
+
+    // peer-b tritt der default-session bei -> Neu-Senden der eigenen Sicht
+    receive({
+      type: 'sessions',
+      sessions: [
+        {
+          sessionId: 'default',
+          createdAt: 1,
+          activeDeviceId: null,
+          isPlaying: false,
+          trackId: null,
+          devices: [
+            { deviceId: 'device-uuid-1', deviceName: 'Pixel 8' },
+            { deviceId: 'peer-b', deviceName: 'iPad' },
+          ],
+        },
+      ],
+    });
+    const after = mockWs.sent.filter((raw) => raw.includes('"routes"')).length;
+    expect(after).toBeGreaterThan(before);
+
+    // Play/Pause-Wechsel (sessions ohne Geraet-Diff) -> kein Neu-Senden
+    receive({
+      type: 'sessions',
+      sessions: [
+        {
+          sessionId: 'default',
+          createdAt: 1,
+          activeDeviceId: 'device-uuid-1',
+          isPlaying: true,
+          trackId: 'track-42',
+          devices: [
+            { deviceId: 'device-uuid-1', deviceName: 'Pixel 8' },
+            { deviceId: 'peer-b', deviceName: 'iPad' },
+          ],
+        },
+      ],
+    });
+    expect(mockWs.sent.filter((raw) => raw.includes('"routes"'))).toHaveLength(after);
+  });
+
+  it('entfernt peer-routes beim disconnect', async () => {
+    await connectWithWatcher();
+    receive({
+      type: 'routes',
+      fromDeviceId: 'peer-b',
+      routes: [{ name: 'JBL Flip', modelName: '', protocol: 'bluetooth', isActive: true }],
+    });
+    service.disconnect();
+    expect(mockLiveSyncState.clearPeerRoutes).toHaveBeenCalled();
+    expect(mockLiveSyncState.peerRoutes).toEqual({});
   });
 });

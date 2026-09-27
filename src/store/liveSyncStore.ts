@@ -13,6 +13,9 @@
  *   inkl. extrapolierbarer Position — clients extrapolieren selbst)
  * - sessions: Übersicht aller Sessions des Users (für die Session-Auswahl,
  *   z.B. um von einem dritten Gerät aus A's und B's Sessions getrennt zu sehen)
+ * - peerRoutes: von Peer-Geräten gemeldete Hardware-Ausgabe-Routes
+ *   (PROTOCOL.md v2.2) — Basis für die Zusammenführung gleicher Ziele im
+ *   RoutePicker (ein Eintrag statt einer Zeile pro Peer)
  */
 
 import { create } from 'zustand';
@@ -55,6 +58,20 @@ export interface LiveSyncSessionSummary {
   devices: { deviceId: string; deviceName: string }[];
 }
 
+/**
+ * Von einem Peer gemeldete Hardware-Ausgabe-Route (PROTOCOL.md v2.2,
+ * routes-Nachricht). Bewusst ohne ID: Die Discovery liefert keine
+ * durchgehend geräteübergreifend eindeutige ID, daher matchen Empfänger
+ * auf name + modelName + protocol.
+ */
+export interface HardwareRoute {
+  name: string;
+  modelName: string;
+  /** 'airplay' | 'chromecast' | 'dlna' | 'sonos' | 'bluetooth'. */
+  protocol: string;
+  isActive: boolean;
+}
+
 interface LiveSyncState {
   /** Live-Sync aktiviert (persistiert). */
   enabled: boolean;
@@ -68,6 +85,8 @@ interface LiveSyncState {
   group: LiveSyncGroupState | null;
   /** Übersicht aller Sessions des Users. */
   sessions: LiveSyncSessionSummary[];
+  /** Zuletzt gemeldete Hardware-Routes je Peer-Gerät (PROTOCOL.md v2.2). */
+  peerRoutes: Record<string, HardwareRoute[]>;
 
   setEnabled: (enabled: boolean) => void;
   setSessionId: (sessionId: string) => void;
@@ -75,6 +94,10 @@ interface LiveSyncState {
   setOwner: (isOwner: boolean) => void;
   setGroup: (group: LiveSyncGroupState) => void;
   setSessions: (sessions: LiveSyncSessionSummary[]) => void;
+  setPeerRoutes: (deviceId: string, routes: HardwareRoute[]) => void;
+  /** Entfernt Peer-Einträge von Geräten, die die Session verlassen haben. */
+  prunePeerRoutes: (knownDeviceIds: string[]) => void;
+  clearPeerRoutes: () => void;
   reset: () => void;
 }
 
@@ -83,6 +106,7 @@ const runtimeState = {
   isOwner: false,
   group: null as LiveSyncGroupState | null,
   sessions: [] as LiveSyncSessionSummary[],
+  peerRoutes: {} as Record<string, HardwareRoute[]>,
 };
 
 export const liveSyncStore = create<LiveSyncState>()(
@@ -98,6 +122,23 @@ export const liveSyncStore = create<LiveSyncState>()(
       setOwner: (isOwner) => set({ isOwner }),
       setGroup: (group) => set({ group }),
       setSessions: (sessions) => set({ sessions }),
+      setPeerRoutes: (deviceId, routes) =>
+        set((state) => ({ peerRoutes: { ...state.peerRoutes, [deviceId]: routes } })),
+      prunePeerRoutes: (knownDeviceIds) =>
+        set((state) => {
+          const known = new Set(knownDeviceIds);
+          const next: Record<string, HardwareRoute[]> = {};
+          let changed = false;
+          for (const [deviceId, routes] of Object.entries(state.peerRoutes)) {
+            if (known.has(deviceId)) {
+              next[deviceId] = routes;
+            } else {
+              changed = true;
+            }
+          }
+          return changed ? { peerRoutes: next } : state;
+        }),
+      clearPeerRoutes: () => set({ peerRoutes: {} }),
       reset: () => set(runtimeState),
     }),
     {
