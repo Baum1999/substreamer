@@ -21,17 +21,50 @@ jest.mock('../../BottomSheet', () => {
   };
 });
 
+jest.mock('../../../services/liveSyncService', () => ({
+  createSession: jest.fn(),
+  switchSession: jest.fn(),
+}));
+
 import { act, fireEvent, render, screen } from '@testing-library/react-native';
 import { Linking } from 'react-native';
 
 import { SHEET_TITLE } from '../copy';
 import { RoutePickerSheet } from '../RoutePickerSheet';
 import { useRoutePickerStore } from '../useRoutePickerStore';
+import {
+  liveSyncStore,
+  type LiveSyncSessionSummary,
+} from '../../../store/liveSyncStore';
 
 const rnqp = require('react-native-queue-player');
+const liveSyncService = require('../../../services/liveSyncService');
 
 /** Settle the discovery promise that the mounted content kicks off on mount. */
 const flush = () => act(async () => {});
+
+function makeSession(
+  overrides: Partial<LiveSyncSessionSummary> = {},
+): LiveSyncSessionSummary {
+  return {
+    sessionId: 'default',
+    createdAt: 0,
+    activeDeviceId: null,
+    isPlaying: false,
+    trackId: null,
+    devices: [],
+    ...overrides,
+  };
+}
+
+beforeEach(() => {
+  liveSyncStore.setState({
+    enabled: false,
+    connected: true,
+    sessionId: 'default',
+    sessions: [],
+  });
+});
 
 describe('RoutePickerSheet', () => {
   beforeEach(() => {
@@ -103,6 +136,91 @@ describe('RoutePickerSheet', () => {
     expect(screen.queryByTestId('route-picker-open-settings')).toBeNull();
     fireEvent.press(screen.getByTestId('route-picker-request-permission'));
     expect(rnqp.Cast.requestLocalNetworkPermission).toHaveBeenCalled();
+    await flush();
+  });
+});
+
+describe('RoutePickerSheet play-sessions section', () => {
+  beforeEach(() => {
+    rnqp.Cast.startDiscovery.mockClear();
+    rnqp.Cast.stopDiscovery.mockClear();
+    liveSyncService.createSession.mockClear();
+    liveSyncService.switchSession.mockClear();
+    act(() => useRoutePickerStore.getState().close());
+    liveSyncStore.setState({
+      enabled: true,
+      connected: true,
+      sessionId: 'default',
+      sessions: [
+        makeSession({
+          sessionId: 'default',
+          activeDeviceId: 'device-other',
+          isPlaying: true,
+          devices: [{ deviceId: 'device-other', deviceName: 'Wohnzimmer' }],
+        }),
+        makeSession({ sessionId: 's2' }),
+      ],
+    });
+  });
+
+  afterEach(() => {
+    act(() => useRoutePickerStore.getState().close());
+  });
+
+  it('is hidden while Live Sync is disabled', async () => {
+    liveSyncStore.setState({ enabled: false });
+    act(() => useRoutePickerStore.getState().open());
+    render(<RoutePickerSheet />);
+    expect(screen.queryByText('Play sessions')).toBeNull();
+    await flush();
+  });
+
+  it('lists the account sessions with owner and state', async () => {
+    act(() => useRoutePickerStore.getState().open());
+    render(<RoutePickerSheet />);
+    expect(screen.getByText('Play sessions')).toBeTruthy();
+    expect(screen.getByText('Shared session')).toBeTruthy();
+    expect(screen.getByText('Playing on Wohnzimmer')).toBeTruthy();
+    expect(screen.getByText('Session 1')).toBeTruthy();
+    expect(screen.getByText('Nobody is playing')).toBeTruthy();
+    expect(screen.getByText('New session')).toBeTruthy();
+    await flush();
+  });
+
+  it('switches to the tapped session and closes the sheet', async () => {
+    act(() => useRoutePickerStore.getState().open());
+    render(<RoutePickerSheet />);
+    fireEvent.press(screen.getByText('Session 1'));
+    expect(liveSyncService.switchSession).toHaveBeenCalledWith('s2');
+    expect(screen.queryByTestId('bottom-sheet')).toBeNull();
+    await flush();
+  });
+
+  it('creates a new session and closes the sheet', async () => {
+    act(() => useRoutePickerStore.getState().open());
+    render(<RoutePickerSheet />);
+    fireEvent.press(screen.getByText('New session'));
+    expect(liveSyncService.createSession).toHaveBeenCalled();
+    expect(screen.queryByTestId('bottom-sheet')).toBeNull();
+    await flush();
+  });
+
+  it('keeps the current session row inert', async () => {
+    act(() => useRoutePickerStore.getState().open());
+    render(<RoutePickerSheet />);
+    fireEvent.press(screen.getByText('Shared session'));
+    expect(liveSyncService.switchSession).not.toHaveBeenCalled();
+    await flush();
+  });
+
+  it('disables session actions while disconnected', async () => {
+    liveSyncStore.setState({ connected: false });
+    act(() => useRoutePickerStore.getState().open());
+    render(<RoutePickerSheet />);
+    fireEvent.press(screen.getByText('Session 1'));
+    fireEvent.press(screen.getByText('New session'));
+    expect(liveSyncService.switchSession).not.toHaveBeenCalled();
+    expect(liveSyncService.createSession).not.toHaveBeenCalled();
     await flush();
   });
 });

@@ -1,9 +1,13 @@
+import Ionicons from '@react-native-vector-icons/ionicons/static';
 import MaterialCommunityIcons from '@react-native-vector-icons/material-design-icons/static';
 import { useCallback, useEffect, useMemo, useRef } from 'react';
 import { Linking, Platform, Pressable, StyleSheet, Text, View } from 'react-native';
 import { Cast, useAudioRoute } from 'react-native-queue-player';
+import { useTranslation } from 'react-i18next';
 
 import { BottomSheet } from '../BottomSheet';
+import { createSession, switchSession } from '../../services/liveSyncService';
+import { DEFAULT_SESSION_ID, liveSyncStore } from '../../store/liveSyncStore';
 import {
   CAST_ACTIVE_LOCAL_SUBTITLE,
   SHEET_TITLE,
@@ -183,6 +187,109 @@ function RoutePickerContent({ theme: t, onClose }: { theme: RoutePickerTheme; on
           <Text style={{ color: t.errorIndicator, fontSize: 12 }}>Cast unavailable on this build</Text>
         </View>
       )}
+      <LiveSyncSessionsSection theme={t} onClose={onClose} />
+    </View>
+  );
+}
+
+/**
+ * Live Sync "Play sessions" section: the account's play sessions plus the
+ * "New session" action. Rendered only while Live Sync is enabled; tapping a
+ * row switches the session (or creates one) and closes the sheet.
+ */
+function LiveSyncSessionsSection({
+  theme,
+  onClose,
+}: {
+  theme: RoutePickerTheme;
+  onClose: () => void;
+}) {
+  const { t } = useTranslation();
+
+  const enabled = liveSyncStore((s) => s.enabled);
+  const connected = liveSyncStore((s) => s.connected);
+  const currentSessionId = liveSyncStore((s) => s.sessionId);
+  const sessions = liveSyncStore((s) => s.sessions);
+
+  const handleSwitch = useCallback(
+    (sessionId: string) => {
+      switchSession(sessionId);
+      onClose();
+    },
+    [onClose],
+  );
+
+  const handleCreate = useCallback(() => {
+    createSession();
+    onClose();
+  }, [onClose]);
+
+  if (!enabled) return null;
+
+  return (
+    <View style={styles.sessions}>
+      <View style={styles.header}>
+        <Text style={[styles.headerKicker, { color: theme.textSubtle }]}>
+          {t('liveSyncSessionsTitle')}
+        </Text>
+      </View>
+      <Text style={[styles.sessionHint, { color: theme.textSubtle }]}>
+        {t('liveSyncSessionHint')}
+      </Text>
+
+      {sessions.map((session, index) => {
+        const owner = session.devices.find((d) => d.deviceId === session.activeDeviceId);
+        const isCurrent = session.sessionId === currentSessionId;
+        const label =
+          session.sessionId === DEFAULT_SESSION_ID
+            ? t('liveSyncSharedSession')
+            : t('liveSyncSessionLabel', { number: index });
+        return (
+          <Pressable
+            key={session.sessionId}
+            onPress={() => handleSwitch(session.sessionId)}
+            disabled={!connected || isCurrent}
+            style={({ pressed }) => [
+              styles.sessionOption,
+              index < sessions.length - 1 && { borderBottomColor: theme.border },
+              pressed && styles.pressed,
+            ]}
+          >
+            <View style={styles.sessionOptionTextWrap}>
+              <Text style={[styles.sessionOptionText, { color: theme.text }]}>{label}</Text>
+              <Text style={[styles.sessionOptionHint, { color: theme.textSubtle }]}>
+                {session.activeDeviceId
+                  ? t('liveSyncSessionOwner', {
+                      device: owner?.deviceName ?? session.activeDeviceId,
+                    })
+                  : t('liveSyncSessionIdle')}
+              </Text>
+            </View>
+            {session.isPlaying && <Ionicons name="play" size={16} color={theme.accent} />}
+            {isCurrent && <Ionicons name="checkmark" size={20} color={theme.accent} />}
+          </Pressable>
+        );
+      })}
+
+      <Pressable
+        onPress={handleCreate}
+        disabled={!connected}
+        style={({ pressed }) => [
+          styles.sessionOption,
+          pressed && styles.pressed,
+          { opacity: connected ? 1 : 0.5 },
+        ]}
+      >
+        <View style={styles.sessionOptionTextWrap}>
+          <Text style={[styles.sessionOptionText, { color: theme.text }]}>
+            {t('liveSyncNewSession')}
+          </Text>
+          <Text style={[styles.sessionOptionHint, { color: theme.textSubtle }]}>
+            {t('liveSyncNewSessionHint')}
+          </Text>
+        </View>
+        <Ionicons name="add-circle-outline" size={20} color={theme.textSubtle} />
+      </Pressable>
     </View>
   );
 }
@@ -258,6 +365,27 @@ const styles = StyleSheet.create({
     textTransform: 'uppercase',
   },
   empty: { padding: 32, alignItems: 'center' },
+  sessions: {
+    paddingTop: 8,
+  },
+  sessionHint: {
+    fontSize: 12,
+    lineHeight: 16,
+    paddingHorizontal: 16,
+    paddingBottom: 8,
+  },
+  sessionOption: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 12,
+    paddingHorizontal: 16,
+    paddingVertical: 14,
+    borderBottomWidth: StyleSheet.hairlineWidth,
+  },
+  sessionOptionTextWrap: { flex: 1, gap: 2 },
+  sessionOptionText: { fontSize: 16, fontWeight: '500' },
+  sessionOptionHint: { fontSize: 12 },
+  pressed: { opacity: 0.6 },
   row: {
     flexDirection: 'row',
     alignItems: 'center',
