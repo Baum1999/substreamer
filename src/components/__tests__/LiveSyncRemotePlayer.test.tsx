@@ -6,7 +6,7 @@
  */
 
 import React from 'react';
-import { fireEvent, render } from '@testing-library/react-native';
+import { fireEvent, render, renderHook } from '@testing-library/react-native';
 import type { LiveSyncGroupState } from '../../store/liveSyncStore';
 
 // --- Mocks an den Modulgrenzen (hoeisted) ---
@@ -15,6 +15,7 @@ const mockLiveSyncState = {
   enabled: true,
   connected: true,
   isOwner: false,
+  sessionId: 'default',
   group: null as LiveSyncGroupState | null,
 };
 
@@ -22,7 +23,11 @@ const mockLiveSyncStore = (selector: (s: typeof mockLiveSyncState) => unknown) =
   selector(mockLiveSyncState);
 mockLiveSyncStore.getState = () => mockLiveSyncState;
 
-jest.mock('../../store/liveSyncStore', () => ({ liveSyncStore: mockLiveSyncStore }));
+// 'default' = reservierte Relay-Session-ID (PROTOCOL.md v1.3, DEFAULT_SESSION_ID).
+jest.mock('../../store/liveSyncStore', () => ({
+  liveSyncStore: mockLiveSyncStore,
+  DEFAULT_SESSION_ID: 'default',
+}));
 
 const mockSendCommand = jest.fn();
 
@@ -94,7 +99,7 @@ jest.mock('../livesync/LiveSyncSessionButton', () => {
 });
 
 // Muss nach den Mocks importiert werden
-const { LiveSyncRemotePlayer } = require('../livesync/LiveSyncRemotePlayer');
+const { LiveSyncRemotePlayer, useRemoteMirrorPrimary } = require('../livesync/LiveSyncRemotePlayer');
 
 function makeGroup(overrides: Partial<LiveSyncGroupState> = {}): LiveSyncGroupState {
   return {
@@ -120,6 +125,7 @@ beforeEach(() => {
   mockLiveSyncState.enabled = true;
   mockLiveSyncState.connected = true;
   mockLiveSyncState.isOwner = false;
+  mockLiveSyncState.sessionId = 'default';
   mockLiveSyncState.group = makeGroup();
   mockRemoteSongs = {
     'track-1': {
@@ -193,5 +199,39 @@ describe('LiveSyncRemotePlayer', () => {
 
     expect(getByText('Live Sync')).toBeTruthy();
     expect(queryByTestId('progress-bar')).toBeNull();
+  });
+});
+
+describe('useRemoteMirrorPrimary', () => {
+  it('is true when another device actively plays the default session', () => {
+    const { result } = renderHook(() => useRemoteMirrorPrimary());
+    expect(result.current).toBe(true);
+  });
+
+  it('is false when the remote session is paused', () => {
+    mockLiveSyncState.group = makeGroup({ isPlaying: false });
+    const { result } = renderHook(() => useRemoteMirrorPrimary());
+    expect(result.current).toBe(false);
+  });
+
+  it('is false when this device deliberately started its own session', () => {
+    mockLiveSyncState.sessionId = 'session-eigen';
+    const { result } = renderHook(() => useRemoteMirrorPrimary());
+    expect(result.current).toBe(false);
+  });
+
+  it('is false while this device is the owner', () => {
+    mockLiveSyncState.isOwner = true;
+    const { result } = renderHook(() => useRemoteMirrorPrimary());
+    expect(result.current).toBe(false);
+  });
+
+  it('is false when Live Sync is disabled or disconnected', () => {
+    mockLiveSyncState.enabled = false;
+    expect(renderHook(() => useRemoteMirrorPrimary()).result.current).toBe(false);
+
+    mockLiveSyncState.enabled = true;
+    mockLiveSyncState.connected = false;
+    expect(renderHook(() => useRemoteMirrorPrimary()).result.current).toBe(false);
   });
 });

@@ -13,7 +13,7 @@ import {
   extrapolatePositionMs,
   sendCommand,
 } from '../../services/liveSyncService';
-import { liveSyncStore } from '../../store/liveSyncStore';
+import { liveSyncStore, DEFAULT_SESSION_ID } from '../../store/liveSyncStore';
 import { LiveSyncSessionButton } from './LiveSyncSessionButton';
 
 const HERO_PADDING = 32;
@@ -25,7 +25,10 @@ const HERO_COVER_SIZE = 600;
  * Session ist (Live Sync an, verbunden), zeigt der Player dessen Track, Cover
  * und extrapolierte Position und steuert ihn fern — derselbe Zustand, den der
  * Mini-Player als LiveSyncRemoteMini und das Session-Sheet als Fernbedienung
- * zeigen. Transport/Seek gehen als command an den Owner (PROTOCOL.md), Takeover,
+ * zeigen. Spielt die Session aktiv und hat dieses Gerät keine eigene Session
+ * aufgemacht, verdrängt der Spiegel auch den lokalen Player-State
+ * (useRemoteMirrorPrimary); sonst greift er nur im leeren Player.
+ * Transport/Seek gehen als command an den Owner (PROTOCOL.md), Takeover,
  * Handoff und Queue weiter über das Session-Sheet (LiveSyncSessionButton).
  */
 
@@ -42,12 +45,37 @@ export function useRemoteMirrorActive(): boolean {
   return enabled && connected && !isOwner && activeDeviceId !== null;
 }
 
+/**
+ * Wahr, wenn die Remote-Session die PRIMÄRE Now-Playing-Quelle ist und den
+ * lokalen Player-State verdrängt: Ein anderes Gerät spielt die abonnierte
+ * Session aktiv, und dieses Gerät hat nie bewusst eine eigene Session
+ * aufgemacht (sessionId 'default' = noch nichts gemacht; createSession bzw.
+ * session_switch setzen eine eigene). Ohne eigene Session ist das lokale
+ * Playback ohnehin Teil der Default-Session (impliziter Takeover).
+ */
+export function useRemoteMirrorPrimary(): boolean {
+  const enabled = liveSyncStore((s) => s.enabled);
+  const connected = liveSyncStore((s) => s.connected);
+  const isOwner = liveSyncStore((s) => s.isOwner);
+  const isPlaying = liveSyncStore((s) => s.group?.isPlaying ?? false);
+  const sessionId = liveSyncStore((s) => s.sessionId);
+
+  return (
+    enabled &&
+    connected &&
+    !isOwner &&
+    isPlaying &&
+    sessionId === DEFAULT_SESSION_ID
+  );
+}
+
 export const LiveSyncRemotePlayer = memo(function LiveSyncRemotePlayer() {
   const { colors } = useTheme();
   const { t } = useTranslation();
   const { width: windowWidth } = useWindowDimensions();
 
   const remoteMirrorActive = useRemoteMirrorActive();
+  const remoteMirrorPrimary = useRemoteMirrorPrimary();
   const group = liveSyncStore((s) => s.group);
 
   const trackId = group?.trackId ?? null;
@@ -75,7 +103,9 @@ export const LiveSyncRemotePlayer = memo(function LiveSyncRemotePlayer() {
     sendCommand(playing ? 'pause' : 'play');
   }, []);
 
-  if (!remoteMirrorActive || !group || !trackId) return null;
+  if (!(remoteMirrorActive || remoteMirrorPrimary) || !group || !trackId) {
+    return null;
+  }
 
   const durationSec = song?.duration ?? 0;
   const positionSec = Math.min(extrapolatePositionMs(group) / 1000, durationSec || Infinity);

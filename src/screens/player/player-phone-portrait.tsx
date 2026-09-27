@@ -44,6 +44,7 @@ import { LiveSyncSessionButton } from '@/components/livesync/LiveSyncSessionButt
 import {
   LiveSyncRemotePlayer,
   useRemoteMirrorActive,
+  useRemoteMirrorPrimary,
 } from '@/components/livesync/LiveSyncRemotePlayer';
 import { SleepTimerCapsule } from '@/components/SleepTimerCapsule';
 import { PlaybackSourceBadge } from '@/components/PlaybackSourceBadge';
@@ -97,6 +98,7 @@ export function PlayerPhonePortrait() {
   const router = useRouter();
   const currentTrack = playerStore((s) => s.currentTrack);
   const remoteMirrorActive = useRemoteMirrorActive();
+  const remoteMirrorPrimary = useRemoteMirrorPrimary();
   const songCoverArtId = useSongCoverArt(currentTrack);
   const currentTrackIndex = playerStore((s) => s.currentTrackIndex);
   const queue = playerStore((s) => s.queue);
@@ -299,16 +301,18 @@ export function PlayerPhonePortrait() {
     ? insets.top + HEADER_BAR_HEIGHT
     : insets.top + HEADER_BAR_HEIGHT;
 
+  // Live Sync: Spielt ein anderes Gerät die abonnierte Session aktiv und hat
+  // dieses Gerät nie eine eigene Session aufgemacht, spiegelt der Haupt-Player
+  // diese Session als primäre Now-Playing-Quelle statt des lokalen
+  // Player-States; im leeren Player auch bei pausierter Remote-Session.
+  if (remoteMirrorPrimary || (!currentTrack && remoteMirrorActive)) {
+    return (
+      <View style={[styles.container, { backgroundColor: colors.background }]}>
+        <LiveSyncRemotePlayer />
+      </View>
+    );
+  }
   if (!currentTrack) {
-    // Live Sync: Spielt ein anderes Gerät die abonnierte Session, spiegelt der
-    // Haupt-Player diese Session statt des EmptyState (Fernbedienung).
-    if (remoteMirrorActive) {
-      return (
-        <View style={[styles.container, { backgroundColor: colors.background }]}>
-          <LiveSyncRemotePlayer />
-        </View>
-      );
-    }
     return (
       <View style={[styles.container, { backgroundColor: colors.background }]}>
         <EmptyState
