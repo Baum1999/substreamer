@@ -15,11 +15,19 @@
  * routen (routes-Nachricht), damit das RoutePicker dasselbe physische Ziel
  * nur einmal zeigt, egal über welche Peer-Geräte es erreichbar ist.
  *
+ * Hardware-Failover: Verliert der Session-Owner sein geteiltes Ausgabeziel
+ * D komplett (Cast-Session networkLoss, OS-Route extern→lokal), fragt er vor
+ * dem Pausieren die Session-Peers per signal-Probe, wer D erreichen kann —
+ * der beste Kandidat (Erreichbarkeit vor Akku, Entscheidung in
+ * utils/hwFailover.ts) übernimmt nahtlos und verbindet D selbst. Ein Gerät
+ * mit niedrigem Akku gibt die Session proaktiv ab (Regel 2, Auto-Handoff).
+ *
  * Spieler-Anbindung: playerService registriert seine Steuerfunktionen per
  * registerPlayerControls() (Import-Richtung bewusst nur playerService →
  * hier, kein zirkulärer Import).
  */
 
+import * as Battery from 'expo-battery';
 import * as ExpoCrypto from 'expo-crypto';
 import { Cast, getCastManager } from 'react-native-queue-player';
 import type { AudioRoute, CastReceiver, CastRoute } from 'react-native-queue-player';
@@ -34,9 +42,19 @@ import {
 } from '../store/liveSyncStore';
 import { playerStore } from '../store/playerStore';
 import { fireAndForget } from '../utils/fireAndForget';
+import {
+  HW_FAILOVER_PROBE_KIND,
+  HW_FAILOVER_PROBE_RESPONSE_KIND,
+  LOW_BATTERY_LEVEL,
+  chooseHwFailoverCandidate,
+  normalizeHwFailoverBattery,
+  type HwFailoverBattery,
+  type HwFailoverRoute,
+} from '../utils/hwFailover';
 import { audioRouteToHardwareRoute, hardwareRouteKey } from '../utils/hardwareRoutes';
 import { getApi, normalizeServerUrl } from './subsonicService';
 import type { Child } from './subsonicService';
+import { withTimeout } from '../utils/withTimeout';
 
 const HEARTBEAT_INTERVAL_MS = 3000;
 const PING_INTERVAL_MS = 30000;
@@ -44,6 +62,18 @@ const PONG_TIMEOUT_MS = 60000;
 const SUPPRESS_AUTO_TAKEOVER_MS = 800;
 const RECONNECT_DELAYS = [1000, 2000, 5000, 10000, 30000];
 const MAX_RECONNECT_DELAY = 60000;
+/** Hardware-Failover: wie lange der Owner auf Probe-Antworten wartet. */
+const HW_PROBE_TIMEOUT_MS = 5000;
+/** Hardware-Failover: wie lange ein Peer für die On-Demand-Discovery wartet. */
+const HW_PEER_DISCOVERY_WAIT_MS = 2000;
+/** Hardware-Failover: Timeout für den Connect des Übernehmers zu D. */
+const HW_ACCEPT_CONNECT_TIMEOUT_MS = 10000;
+/** Hardware-Failover: wie lange eine positive Probe-Antwort als Akzeptanz-Kontext gilt. */
+const HW_ACCEPT_VALIDITY_MS = 60000;
+/** Hardware-Failover: Nachlauf-Sperre gegen Flapping. */
+const HW_FAILOVER_COOLDOWN_MS = 15000;
+/** Hardware-Failover: Route darf auch dann noch als "verloren beim Spielen" zählen, wenn der OS-Verlust die Wiedergabe schon pausiert hat. */
+const HW_LOSS_PLAYING_WINDOW_MS = 10000;
 
 /** Steuerfunktionen des Players, von playerService registriert. */
 export interface LiveSyncPlayerControls {
@@ -116,6 +146,8 @@ function publishHardwareRoutes(force = false): void {
  * Passiv die lokale Sicht verfolgen (Push-Events von RNQP, kein Scanning —
  * Discovery läuft nur, während das RoutePickerSheet offen ist, und genau dann
  * melden wir auch die entdeckten Receiver). Idempotent, einmalig registriert.
+ * Verschwindet die aktive geteilte Route, läuft hier zusätzlich der
+ * Hardware-Failover-Anstoß (handleSharedRouteLost).
  */
 function ensureHardwareRoutesWatcher(): void {
   if (hardwareWatcherDisposers.length > 0) return;
@@ -131,14 +163,32 @@ function ensureHardwareRoutesWatcher(): void {
     const routeSub = Cast.addRouteListener((route) => {
       activeCastRoute = route;
       publishHardwareRoutes();
+      // Cast-Verlust wird bewusst NICHT hier erkannt: extern→lokal feuert auch
+      // bei bewusstem Disconnect, und der Grund steht nur im sessionDied-Event.
+      // OS-Routen (Bluetooth) haben kein sessionDied — sie laufen über den
+      // audioRouteChange-Listener unten.
+    });
+    const sessionDiedSub = Cast.addSessionDiedListener((event) => {
+      // Nur ein Verlust löst den Failover aus — bewusstes Trennen
+      // (userDisconnect) oder ein vom Nutzer gesteuerter Diebstahl der Route
+      // (stolen) sollen die Session nicht weiterschieben.
+      if (event.reason !== 'networkLoss') return;
+      const lost = castRouteToHardwareRoute(activeCastRoute);
+      if (lost) handleSharedRouteLost(lost);
     });
     const audioUnsub = manager.onAudioRouteChange((route) => {
+      const previous = activeAudioRoute;
       activeAudioRoute = route;
       publishHardwareRoutes();
+      const lost = audioRouteToHardwareRoute(previous);
+      // Extern → extern ist ein Zielwechsel, kein Verlust: nur wenn die neue
+      // Route kein geteiltes Ziel mehr ist, gilt D als verloren.
+      if (lost && !audioRouteToHardwareRoute(route)) handleSharedRouteLost(lost);
     });
     hardwareWatcherDisposers = [
       () => receiversSub.remove(),
       () => routeSub.remove(),
+      () => sessionDiedSub.remove(),
       audioUnsub,
     ];
   } catch {
@@ -150,6 +200,337 @@ function ensureHardwareRoutesWatcher(): void {
 /** Peer-Routes von Geräten entfernen, die die Session verlassen haben. */
 function prunePeerRoutes(devices: { deviceId: string }[]): void {
   liveSyncStore.getState().prunePeerRoutes(devices.map((d) => d.deviceId));
+}
+
+// --- Hardware-Failover: Owner verliert das gemeinsame Ausgabeziel D ---
+
+/**
+ * Aktive Cast-Route als HardwareRoute, wenn sie ein geteiltes Ziel ist.
+ * modelName kommt aus der Discovery (Receiver-Id → Modell), nicht aus der
+ * Route selbst — dieselben Felder wie bei der routes-Nachricht.
+ */
+function castRouteToHardwareRoute(route: CastRoute | null): HardwareRoute | null {
+  if (!route || route.castProtocol === 'local' || route.receiverId === '') return null;
+  const receiver = discoveredReceivers.find((r) => r.id === route.receiverId);
+  return {
+    name: route.name,
+    modelName: receiver?.modelName ?? '',
+    protocol: route.castProtocol,
+    isActive: true,
+  };
+}
+
+/** Aktuell aktives geteiltes Ausgabeziel dieses Geräts (OS- oder Cast-Route). */
+function currentSharedRoute(): HardwareRoute | null {
+  return (
+    audioRouteToHardwareRoute(activeAudioRoute) ??
+    castRouteToHardwareRoute(activeCastRoute)
+  );
+}
+
+/** Letzter Zeitpunkt, zu dem die Wiedergabe lief (für das Verlust-Fenster). */
+let lastPlayingAt = 0;
+let hwFailoverCooldownUntil = 0;
+/** Laufende Probe des Owners: wer kann das verlorene D erreichen? */
+let activeProbe: {
+  requestId: string;
+  route: HardwareRoute;
+  /** Was passiert, wenn kein Peer D erreichen kann: pausieren oder Auto-Handoff. */
+  fallback: 'pause' | 'auto-handoff';
+  responses: Map<string, { reachable: 'active' | 'visible' | 'no'; battery: HwFailoverBattery }>;
+  timer: ReturnType<typeof setTimeout>;
+} | null = null;
+/**
+ * Eigene letzte positive Probe-Antwort: Akzeptanz-Kontext — beim passenden
+ * takeover_granted wird D erst selbst verbunden und erst dann fortgesetzt.
+ */
+let pendingHwAccept: {
+  route: HwFailoverRoute;
+  /** receiverId der eigenen Discovery (null = OS-verwaltete Route, kein App-Connect nötig). */
+  receiverId: string | null;
+  expiresAt: number;
+} | null = null;
+
+function clearHwFailoverState(): void {
+  if (activeProbe) {
+    clearTimeout(activeProbe.timer);
+    activeProbe = null;
+  }
+  pendingHwAccept = null;
+}
+
+/** Akku-Zustand dieses Geräts für Probe-Antworten (null = nicht verfügbar). */
+async function readHwFailoverBattery(): Promise<HwFailoverBattery> {
+  try {
+    const power = await Battery.getPowerStateAsync();
+    const level =
+      typeof power.batteryLevel === 'number' &&
+      power.batteryLevel >= 0 &&
+      power.batteryLevel <= 1
+        ? power.batteryLevel
+        : null;
+    const charging =
+      power.batteryState === Battery.BatteryState.CHARGING ||
+      power.batteryState === Battery.BatteryState.FULL;
+    return { level, charging };
+  } catch {
+    return { level: null, charging: false };
+  }
+}
+
+/** Wiedergabe pausieren, falls sie läuft (Fallback, wenn kein Peer D erreicht). */
+async function pauseIfPlaying(): Promise<void> {
+  if (playerControls && playerStore.getState().playbackState === 'playing') {
+    await playerControls.togglePlayPause();
+  }
+}
+
+/**
+ * Geteilte externe Route ist verschwunden (Owner-Sicht). Löst die Probe aus,
+ * wenn dieses Gerät Session-Owner ist, verbunden ist und (gerade noch) spielte.
+ */
+function handleSharedRouteLost(route: HardwareRoute): void {
+  if (!isOwner) return;
+  if (!liveSyncStore.getState().connected) return;
+  if (activeProbe) return;
+  const now = Date.now();
+  if (now < hwFailoverCooldownUntil) return;
+  if (
+    playerStore.getState().playbackState !== 'playing' &&
+    now - lastPlayingAt > HW_LOSS_PLAYING_WINDOW_MS
+  ) {
+    return;
+  }
+  startHwFailoverProbe(route, 'pause');
+}
+
+function startHwFailoverProbe(
+  route: HardwareRoute,
+  fallback: 'pause' | 'auto-handoff',
+): void {
+  const ownDeviceId = deviceIdentityStore.getState().deviceId;
+  const peers = (liveSyncStore.getState().group?.devices ?? []).filter(
+    (d) => d.deviceId !== ownDeviceId,
+  );
+  if (peers.length === 0) {
+    if (fallback === 'pause') {
+      fireAndForget(pauseIfPlaying(), 'livesync-hw-failover-pause');
+    }
+    return;
+  }
+  const requestId = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+  activeProbe = {
+    requestId,
+    route,
+    fallback,
+    responses: new Map(),
+    timer: setTimeout(finishHwFailoverProbe, HW_PROBE_TIMEOUT_MS),
+  };
+  console.log('[LiveSync] Hardware target lost, probing peers for:', route.name);
+  for (const peer of peers) {
+    send({
+      type: 'signal',
+      toDeviceId: peer.deviceId,
+      payload: {
+        kind: HW_FAILOVER_PROBE_KIND,
+        requestId,
+        route: { name: route.name, modelName: route.modelName, protocol: route.protocol },
+      },
+    });
+  }
+}
+
+/** Probe-Deadline: Entscheidung über die bisher eingetroffenen Antworten. */
+function finishHwFailoverProbe(): void {
+  const probe = activeProbe;
+  if (!probe) return;
+  clearHwFailoverState();
+  hwFailoverCooldownUntil = Date.now() + HW_FAILOVER_COOLDOWN_MS;
+  const candidates = [...probe.responses.entries()].map(([deviceId, response]) => ({
+    deviceId,
+    reachable: response.reachable,
+    battery: response.battery,
+  }));
+  const best = chooseHwFailoverCandidate(candidates);
+  if (best) {
+    console.log('[LiveSync] Handing session over to peer:', best.deviceId);
+    requestHandoff(best.deviceId, { resume: true });
+  } else if (probe.fallback === 'pause') {
+    fireAndForget(pauseIfPlaying(), 'livesync-hw-failover-pause');
+  } else {
+    // Regel 2 ohne D-erreichbaren Peer: Session über Auto-Handoff retten
+    // (PROTOCOL.md v2.1, das Relay wählt den Abonnenten mit neuestem lastSeen).
+    console.log('[LiveSync] No peer reaches the target, auto-handoff');
+    requestHandoff(null, { resume: true });
+  }
+}
+
+/** Probe-Antwort eines Peers einsammeln (Owner-Seite). */
+function handleHwFailoverProbeResponse(fromDeviceId: string, payload: Record<string, unknown>): void {
+  if (!activeProbe) return;
+  if (payload.requestId !== activeProbe.requestId) return;
+  if (fromDeviceId === deviceIdentityStore.getState().deviceId) return;
+  const reachable = payload.reachable;
+  if (reachable !== 'active' && reachable !== 'visible' && reachable !== 'no') return;
+  activeProbe.responses.set(fromDeviceId, {
+    reachable,
+    battery: normalizeHwFailoverBattery(payload.battery),
+  });
+}
+
+/**
+ * Probe eines Owners beantworten (Peer-Seite): Kann dieses Gerät D erreichen?
+ * 'active' = D ist die eigene aktive Route; 'visible' = D in der (On-Demand-)
+ * Discovery gefunden und per Cast.connect erreichbar; sonst 'no'.
+ */
+async function handleHwFailoverProbe(fromDeviceId: string, payload: Record<string, unknown>): Promise<void> {
+  if (typeof fromDeviceId !== 'string' || fromDeviceId.length === 0) return;
+  if (fromDeviceId === deviceIdentityStore.getState().deviceId) return;
+  const route = payload.route as HwFailoverRoute | undefined;
+  if (
+    !payload.requestId ||
+    !route ||
+    typeof route.name !== 'string' ||
+    typeof route.protocol !== 'string'
+  ) {
+    return;
+  }
+  const key = hardwareRouteKey(route);
+  const lastKnownBattery = await readHwFailoverBattery();
+  const reply = (reachable: 'active' | 'visible' | 'no'): void => {
+    send({
+      type: 'signal',
+      toDeviceId: fromDeviceId,
+      payload: {
+        kind: HW_FAILOVER_PROBE_RESPONSE_KIND,
+        requestId: payload.requestId,
+        reachable,
+        battery: lastKnownBattery,
+      },
+    });
+  };
+
+  const ownAudio = audioRouteToHardwareRoute(activeAudioRoute);
+  if (ownAudio && hardwareRouteKey(ownAudio) === key) {
+    reply('active');
+    return;
+  }
+  const ownCast = castRouteToHardwareRoute(activeCastRoute);
+  if (ownCast && hardwareRouteKey(ownCast) === key) {
+    pendingHwAccept = {
+      route,
+      receiverId: activeCastRoute!.receiverId,
+      expiresAt: Date.now() + HW_ACCEPT_VALIDITY_MS,
+    };
+    reply('active');
+    return;
+  }
+  if (isCastProtocol(route.protocol)) {
+    const receiverId = await findReceiverByRouteKey(key);
+    if (receiverId) {
+      pendingHwAccept = {
+        route,
+        receiverId,
+        expiresAt: Date.now() + HW_ACCEPT_VALIDITY_MS,
+      };
+      reply('visible');
+    } else {
+      reply('no');
+    }
+  } else {
+    // OS-verwaltet (Bluetooth): App kann nicht selbst verbinden — nur die
+    // aktive Route zählt, sonst unerreichbar.
+    reply('no');
+  }
+}
+
+/** Protokoll, für das die App selbst verbinden kann (Cast-Discovery). */
+function isCastProtocol(protocol: string): boolean {
+  return (
+    protocol === 'airplay' ||
+    protocol === 'chromecast' ||
+    protocol === 'dlna' ||
+    protocol === 'sonos'
+  );
+}
+
+/**
+ * ReceiverId für ein Ziel per Discovery finden. Discovery läuft normalerweise
+ * nur, während das RoutePickerSheet offen ist — deshalb hier On-Demand-Scanning
+ * (nur starten/stoppen, wenn nicht schon gescannt wird).
+ */
+async function findReceiverByRouteKey(key: string): Promise<string | null> {
+  const match = (): CastReceiver | undefined =>
+    Cast.getReceivers().find((receiver) =>
+      hardwareRouteKey({
+        name: receiver.name,
+        modelName: receiver.modelName,
+        protocol: receiver.castProtocol,
+      }) === key,
+    );
+  const direct = match();
+  if (direct) return direct.id;
+  let started = false;
+  try {
+    if (!Cast.isDiscovering()) {
+      await Cast.startDiscovery();
+      started = true;
+    }
+    const deadline = Date.now() + HW_PEER_DISCOVERY_WAIT_MS;
+    while (Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 200));
+      const found = match();
+      if (found) return found.id;
+    }
+    return null;
+  } catch {
+    return null;
+  } finally {
+    if (started) {
+      Cast.stopDiscovery().catch(() => {
+        // Scannen war eh nur für die Probe gestartet — Ignorierfehler harmlos.
+      });
+    }
+  }
+}
+
+/**
+ * takeover_granted für eine Hardware-Failover-Übernahme: D selbst erreichen
+ * (aktiv oder per Connect) und erst dann die Session fortsetzen. Schlägt das
+ * fehl, bleibt dieses Gerät Owner ohne Ton — es spielt nichts Ungewolltes.
+ */
+async function resumeHwFailoverGrant(
+  accept: { route: HwFailoverRoute; receiverId: string | null },
+  msg: Parameters<typeof resumeRemoteSession>[0],
+): Promise<void> {
+  const key = hardwareRouteKey(accept.route);
+  const ownAudio = audioRouteToHardwareRoute(activeAudioRoute);
+  if (ownAudio && hardwareRouteKey(ownAudio) === key) {
+    await resumeRemoteSession(msg);
+    return;
+  }
+  const ownCast = castRouteToHardwareRoute(activeCastRoute);
+  if (ownCast && hardwareRouteKey(ownCast) === key) {
+    await resumeRemoteSession(msg);
+    return;
+  }
+  if (!accept.receiverId) {
+    console.warn('[LiveSync] HW failover grant declined: target route gone');
+    return;
+  }
+  try {
+    const connected = await withTimeout(
+      () => Cast.connect(accept.receiverId!),
+      HW_ACCEPT_CONNECT_TIMEOUT_MS,
+    );
+    if (connected === 'timeout') {
+      console.warn('[LiveSync] HW failover grant declined: connect timeout');
+      return;
+    }
+    await resumeRemoteSession(msg);
+  } catch (error) {
+    console.warn('[LiveSync] HW failover grant declined: connect failed:', error);
+  }
 }
 
 let ws: WebSocket | null = null;
@@ -283,18 +664,20 @@ export function requestTakeover(options?: { resume?: boolean }): void {
 /**
  * Session an ein anderes Gerät übergeben (PROTOCOL.md v1.2). Darf jedes
  * verbundene Gerät anfordern — auch unbeteiligt. resume=true = das Ziel lädt
- * Queue + Position und spielt nahtlos weiter.
+ * Queue + Position und spielt nahtlos weiter. Ohne targetDeviceId (v2.1)
+ * wählt das Relay das Ziel selbst (Auto-Handoff, neuester lastSeen).
  */
 export function requestHandoff(
-  targetDeviceId: string,
+  targetDeviceId: string | null,
   options?: { resume?: boolean },
 ): void {
-  send({
+  const msg: Record<string, unknown> = {
     type: 'handoff_request',
     epoch,
-    targetDeviceId,
     resume: options?.resume === true,
-  });
+  };
+  if (targetDeviceId) msg.targetDeviceId = targetDeviceId;
+  send(msg);
 }
 
 /** Verfügbare Fernsteuerungs-Aktionen (command → Owner, PROTOCOL.md v1.2). */
@@ -559,6 +942,23 @@ function handleMessage(raw: string): void {
         liveSyncStore.getState().setPeerRoutes(msg.fromDeviceId, msg.routes);
       }
       break;
+    case 'signal': {
+      // 1:1-Weiterleitung des Relays (PROTOCOL.md v1.3) — Payload uninterpretiert.
+      // Hier laufen die Hardware-Failover-Proben des Owners und die Antworten der Peers.
+      const payload = msg.payload;
+      if (!payload || typeof payload !== 'object') break;
+      if (typeof msg.fromDeviceId !== 'string') break;
+      const kind = (payload as { kind?: unknown }).kind;
+      if (kind === HW_FAILOVER_PROBE_KIND) {
+        fireAndForget(
+          handleHwFailoverProbe(msg.fromDeviceId, payload as Record<string, unknown>),
+          'livesync-hw-probe',
+        );
+      } else if (kind === HW_FAILOVER_PROBE_RESPONSE_KIND) {
+        handleHwFailoverProbeResponse(msg.fromDeviceId, payload as Record<string, unknown>);
+      }
+      break;
+    }
     case 'takeover_granted': {
       epoch = msg.epoch;
       const wasOwner = isOwner;
@@ -580,7 +980,15 @@ function handleMessage(raw: string): void {
         }
       } else if (grantedToSelf && msg.resume) {
         // Wir haben mit resume angefragt: Session an Position laden und weiterspielen.
-        fireAndForget(resumeRemoteSession(msg), 'livesync-resume');
+        // Bei einer Hardware-Failover-Übernahme (positive Probe-Antwort auf D
+        // ausstehend) wird D zuerst selbst verbunden und nur bei Erfolg fortgesetzt.
+        const accept = pendingHwAccept;
+        pendingHwAccept = null;
+        if (accept && Date.now() < accept.expiresAt) {
+          fireAndForget(resumeHwFailoverGrant(accept, msg), 'livesync-hw-resume');
+        } else {
+          fireAndForget(resumeRemoteSession(msg), 'livesync-resume');
+        }
       }
       break;
     }
@@ -668,6 +1076,11 @@ function stopTimers(): void {
 function ensurePlayerWatcher(): void {
   if (playerWatcherUnsubscribe) return;
   playerWatcherUnsubscribe = playerStore.subscribe((state, prev) => {
+    if (state.playbackState === 'playing') {
+      // Für den Hardware-Failover: wann lief Wiedergabe zuletzt? (Progress-
+      // Updates feuern den Watcher laufend, das Fenster bleibt dadurch frisch.)
+      lastPlayingAt = Date.now();
+    }
     if (state.playbackState === 'playing' && prev.playbackState !== 'playing') {
       maybeRequestImplicitTakeover();
     }
@@ -680,6 +1093,62 @@ function ensurePlayerWatcher(): void {
  */
 export function registerPlayerControls(controls: LiveSyncPlayerControls): void {
   playerControls = controls;
+}
+
+// --- Regel 2: niedriger Akku gibt die Session proaktiv ab ---
+
+let batteryWatcherDisposers: Array<() => void> = [];
+/** Einmal pro Unterschreiten der Schwelle auslösen (re-arm beim Laden/Übersteigen). */
+let lowBatteryArmed = true;
+
+/**
+ * Akku-Verlust-Vermutung prüfen: Owner, spielend, verbunden, unter der Schwelle
+ * und im Akkubetrieb → Session proaktiv abgeben. Mit aktivem geteiltem Ziel D
+ * läuft dieselbe Probe wie beim Verbindungsverlust (bester Peer übernimmt am
+ * Ziel); ohne Ziel bzw. ohne D-erreichbaren Peer greift der Auto-Handoff.
+ */
+function evaluateLowBatteryHandoff(): void {
+  fireAndForget(
+    (async () => {
+      const battery = await readHwFailoverBattery();
+      const belowThreshold =
+        !battery.charging && battery.level !== null && battery.level < LOW_BATTERY_LEVEL;
+      // Re-arm unabhängig vom Owner-Status, sonst bleibt die Flagge hängen,
+      // wenn das Gerät die Session schon abgegeben hat.
+      if (!belowThreshold) {
+        lowBatteryArmed = true;
+        return;
+      }
+      if (!lowBatteryArmed) return;
+      if (!isOwner || !liveSyncStore.getState().connected) return;
+      if (playerStore.getState().playbackState !== 'playing') return;
+      if (activeProbe || Date.now() < hwFailoverCooldownUntil) return;
+      lowBatteryArmed = false;
+      const route = currentSharedRoute();
+      if (route) {
+        startHwFailoverProbe(route, 'auto-handoff');
+      } else {
+        hwFailoverCooldownUntil = Date.now() + HW_FAILOVER_COOLDOWN_MS;
+        requestHandoff(null, { resume: true });
+      }
+    })(),
+    'livesync-low-battery-handoff',
+  );
+}
+
+/** Akku-Änderungen beobachten (einmalig, idempotent). */
+function ensureBatteryWatcher(): void {
+  if (batteryWatcherDisposers.length > 0) return;
+  try {
+    const levelSub = Battery.addBatteryLevelListener(() => evaluateLowBatteryHandoff());
+    const stateSub = Battery.addBatteryStateListener(() => evaluateLowBatteryHandoff());
+    batteryWatcherDisposers = [
+      () => levelSub.remove(),
+      () => stateSub.remove(),
+    ];
+  } catch {
+    // expo-battery nicht verfügbar (z.B. JS-Only-Umgebung) — Regel 2 bleibt stumm.
+  }
 }
 
 /**
@@ -753,6 +1222,7 @@ export function disconnect(): void {
   liveSyncStore.getState().setConnected(false);
   liveSyncStore.getState().clearPeerRoutes();
   lastSentRoutesKey = null;
+  clearHwFailoverState();
 }
 
 function scheduleReconnect(): void {
@@ -800,6 +1270,7 @@ export function isConnected(): boolean {
 export function initLiveSyncService(): void {
   ensurePlayerWatcher();
   ensureHardwareRoutesWatcher();
+  ensureBatteryWatcher();
   if (liveSyncStore.getState().enabled) {
     void connect();
   }
@@ -814,6 +1285,8 @@ export function cleanupLiveSyncService(): void {
   }
   for (const dispose of hardwareWatcherDisposers) dispose();
   hardwareWatcherDisposers = [];
+  for (const dispose of batteryWatcherDisposers) dispose();
+  batteryWatcherDisposers = [];
   setOwnerState(false);
   console.log('[LiveSync] Service cleaned up');
 }

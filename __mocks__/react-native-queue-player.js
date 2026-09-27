@@ -128,6 +128,7 @@ function makeCastSub(name) {
 let castRouteState = { castProtocol: 'local', receiverId: '', name: '', iconHint: 'phone', protocolVersion: '' };
 let castReceiversState = [];
 let castAudioRouteState = { kind: 'speaker', name: '', identifier: '', isExternal: false, isSystemManaged: true };
+let castDiscovering = false;
 
 const castManager = {
   getCurrentAudioRoute: jest.fn(() => castAudioRouteState),
@@ -141,8 +142,15 @@ const castManager = {
 const cast = {
   getSupportedProtocols: jest.fn(() => ['local']),
   isCastAvailable: jest.fn(() => false),
-  startDiscovery: jest.fn(() => Promise.resolve()),
-  stopDiscovery: jest.fn(() => Promise.resolve()),
+  startDiscovery: jest.fn(() => {
+    castDiscovering = true;
+    return Promise.resolve();
+  }),
+  stopDiscovery: jest.fn(() => {
+    castDiscovering = false;
+    return Promise.resolve();
+  }),
+  isDiscovering: jest.fn(() => castDiscovering),
   connect: jest.fn(() => Promise.resolve()),
   disconnect: jest.fn(() => Promise.resolve()),
   showSystemPicker: jest.fn(() => Promise.resolve()),
@@ -160,6 +168,10 @@ const cast = {
   addReceiversListener: (cb) => {
     cb(castReceiversState);
     const unsub = makeCastSub('castReceivers')(cb);
+    return { remove: unsub };
+  },
+  addSessionDiedListener: (cb) => {
+    const unsub = makeCastSub('castSessionDied')(cb);
     return { remove: unsub };
   },
 };
@@ -290,11 +302,15 @@ module.exports = {
       castAudioRouteState = route;
       (castListeners['castAudioRoute'] || []).forEach((cb) => cb(route));
     },
+    emitSessionDied: (event) => {
+      (castListeners['castSessionDied'] || []).forEach((cb) => cb(event));
+    },
     reset: () => {
       for (const k of Object.keys(castListeners)) delete castListeners[k];
       castRouteState = { castProtocol: 'local', receiverId: '', name: '', iconHint: 'phone', protocolVersion: '' };
       castReceiversState = [];
       castAudioRouteState = { kind: 'speaker', name: '', identifier: '', isExternal: false, isSystemManaged: true };
+      castDiscovering = false;
       for (const key of Object.keys(cast)) {
         if (typeof cast[key]?.mockClear === 'function') cast[key].mockClear();
       }

@@ -86,6 +86,23 @@ let mockApi: {
   getSong: (args: { id: string }) => Promise<{ status: string; song?: any }>;
 } | null = null;
 
+/** expo-battery-Mock: PowerState pro Test setzbar, Listener zum Auslösen. */
+let mockBatteryListeners: Array<(event: unknown) => void> = [];
+const mockPowerState = { batteryLevel: 0.8, batteryState: 2 };
+
+jest.mock('expo-battery', () => ({
+  BatteryState: { UNKNOWN: 0, UNPLUGGED: 1, CHARGING: 2, FULL: 3 },
+  getPowerStateAsync: jest.fn(async () => mockPowerState),
+  addBatteryLevelListener: jest.fn((cb) => {
+    mockBatteryListeners.push(cb);
+    return { remove: () => {} };
+  }),
+  addBatteryStateListener: jest.fn((cb) => {
+    mockBatteryListeners.push(cb);
+    return { remove: () => {} };
+  }),
+}));
+
 jest.mock('expo-crypto', () => ({
   CryptoDigestAlgorithm: { MD5: 'MD5' },
   CryptoEncoding: { HEX: 'hex' },
@@ -158,6 +175,10 @@ beforeEach(() => {
   mockLiveSyncState.sessionId = 'default';
   mockLiveSyncState.sessions = [];
   mockLiveSyncState.peerRoutes = {};
+  mockLiveSyncState.connected = false;
+  mockBatteryListeners = [];
+  mockPowerState.batteryLevel = 0.8;
+  mockPowerState.batteryState = 2;
   // Cross-Test-Leak verhindern: Tests duerfen den Player-Zustand mutieren.
   mockPlayerState.playbackState = 'playing';
   mockPlayerState.currentTrack = { id: 'track-42' } as any;
@@ -969,3 +990,554 @@ describe('liveSyncService: hardware-routes (v2.2)', () => {
     expect(mockLiveSyncState.peerRoutes).toEqual({});
   });
 });
+
+describe('liveSyncService: hardware-failover (Owner verliert Ziel D)', () => {
+  const BT_JBL = {
+    kind: 'bluetoothA2DP',
+    name: 'JBL Flip',
+    identifier: '',
+    isExternal: true,
+    isSystemManaged: true,
+  };
+  const LOCAL_SPEAKER = {
+    kind: 'speaker',
+    name: '',
+    identifier: '',
+    isExternal: false,
+    isSystemManaged: true,
+  };
+  const CC_RECEIVER = {
+    id: 'chromecast:abc',
+    castProtocol: 'chromecast',
+    name: 'Living Room',
+    iconHint: 'speaker',
+    capabilities: {},
+    protocolVersion: '',
+    modelName: 'Google Home',
+  };
+
+  function sentOf(type: string): any[] {
+    return mockWs.sent.map((raw) => JSON.parse(raw)).filter((m) => m.type === type);
+  }
+
+  function probes(): any[] {
+    return sentOf('signal').filter((m) => m.payload?.kind === 'hwFailoverProbe');
+  }
+
+  function welcomeAsOwner(peerIds: string[] = []): void {
+    receive({
+      type: 'welcome',
+      group: {
+        activeDeviceId: 'device-uuid-1',
+        epoch: 1,
+        trackId: 'track-42',
+        positionMs: 1000,
+        positionServerTs: Date.now(),
+        isPlaying: true,
+        volume: null,
+        queue: ['track-42'],
+        queueIndex: 0,
+        devices: [
+          { deviceId: 'device-uuid-1', deviceName: 'Pixel 8', lastSeen: Date.now() },
+          ...peerIds.map((id) => ({ deviceId: id, deviceName: id, lastSeen: Date.now() })),
+        ],
+      },
+    });
+  }
+
+  async function connectWithWatcher() {
+    service.registerPlayerControls(mockControls);
+    await service.connect();
+    openSocket();
+    service.initLiveSyncService();
+    return require('react-native-queue-player');
+  }
+
+  it('verlorene OS-Route (BT → Lautsprecher) probt alle Session-Peers', async () => {
+    const rnqp = await connectWithWatcher();
+    welcomeAsOwner(['peer-b', 'peer-c']);
+    rnqp.__cast.setAudioRoute(BT_JBL);
+    rnqp.__cast.setAudioRoute(LOCAL_SPEAKER);
+
+    const sent = probes();
+    expect(sent).toHaveLength(2);
+    expect(new Set(sent.map((m) => m.toDeviceId))).toEqual(new Set(['peer-b', 'peer-c']));
+    expect(sent[0].payload.route).toEqual({
+      name: 'JBL Flip',
+      modelName: '',
+      protocol: 'bluetooth',
+    });
+    expect(typeof sent[0].payload.requestId).toBe('string');
+    expect(mockControls.togglePlayPause).not.toHaveBeenCalled();
+  });
+
+  it('Übergabe an den besten Kandidaten: active schlägt charging-visible', async () => {
+    const rnqp = await connectWithWatcher();
+    welcomeAsOwner(['peer-b', 'peer-c']);
+    rnqp.__cast.setAudioRoute(BT_JBL);
+    rnqp.__cast.setAudioRoute(LOCAL_SPEAKER);
+
+    for (const probe of probes()) {
+      const isPeerC = probe.toDeviceId === 'peer-c';
+      receive({
+        type: 'signal',
+        fromDeviceId: probe.toDeviceId,
+        payload: {
+          kind: 'hwFailoverProbeResponse',
+          requestId: probe.payload.requestId,
+          reachable: isPeerC ? 'active' : 'visible',
+          battery: { level: 0.5, charging: !isPeerC },
+        },
+      });
+    }
+    await jest.advanceTimersByTimeAsync(5000);
+
+    const handoffs = sentOf('handoff_request');
+    expect(handoffs).toHaveLength(1);
+    expect(handoffs[0].targetDeviceId).toBe('peer-c');
+    expect(handoffs[0].resume).toBe(true);
+    expect(mockControls.togglePlayPause).not.toHaveBeenCalled();
+  });
+
+  it('Antwort ohne Kandidat: Pause statt Übergabe ("wie bisher")', async () => {
+    const rnqp = await connectWithWatcher();
+    welcomeAsOwner(['peer-b']);
+    rnqp.__cast.setAudioRoute(BT_JBL);
+    rnqp.__cast.setAudioRoute(LOCAL_SPEAKER);
+
+    await jest.advanceTimersByTimeAsync(5000);
+    expect(sentOf('handoff_request')).toHaveLength(0);
+    expect(mockControls.togglePlayPause).toHaveBeenCalledTimes(1);
+  });
+
+  it('Antwort nur "no": ebenfalls Pause', async () => {
+    const rnqp = await connectWithWatcher();
+    welcomeAsOwner(['peer-b']);
+    rnqp.__cast.setAudioRoute(BT_JBL);
+    rnqp.__cast.setAudioRoute(LOCAL_SPEAKER);
+
+    const probe = probes()[0];
+    receive({
+      type: 'signal',
+      fromDeviceId: 'peer-b',
+      payload: {
+        kind: 'hwFailoverProbeResponse',
+        requestId: probe.payload.requestId,
+        reachable: 'no',
+        battery: { level: 0.9, charging: true },
+      },
+    });
+    await jest.advanceTimersByTimeAsync(5000);
+    expect(sentOf('handoff_request')).toHaveLength(0);
+    expect(mockControls.togglePlayPause).toHaveBeenCalledTimes(1);
+  });
+
+  it('keine Peers in der Session: sofort pausieren', async () => {
+    const rnqp = await connectWithWatcher();
+    welcomeAsOwner([]);
+    rnqp.__cast.setAudioRoute(BT_JBL);
+    rnqp.__cast.setAudioRoute(LOCAL_SPEAKER);
+
+    expect(probes()).toHaveLength(0);
+    expect(mockControls.togglePlayPause).toHaveBeenCalledTimes(1);
+  });
+
+  it('als Nicht-Owner keinen Failover anstoßen', async () => {
+    const rnqp = await connectWithWatcher();
+    receive({
+      type: 'welcome',
+      group: {
+        activeDeviceId: 'peer-b',
+        epoch: 1,
+        trackId: 'track-42',
+        positionMs: 1000,
+        positionServerTs: Date.now(),
+        isPlaying: true,
+        volume: null,
+        queue: null,
+        queueIndex: null,
+        devices: [
+          { deviceId: 'device-uuid-1', deviceName: 'Pixel 8', lastSeen: Date.now() },
+          { deviceId: 'peer-b', deviceName: 'iPad', lastSeen: Date.now() },
+        ],
+      },
+    });
+    rnqp.__cast.setAudioRoute(BT_JBL);
+    rnqp.__cast.setAudioRoute(LOCAL_SPEAKER);
+
+    expect(probes()).toHaveLength(0);
+    expect(mockControls.togglePlayPause).not.toHaveBeenCalled();
+  });
+
+  it('Zielwechsel extern → extern ist kein Verlust von D', async () => {
+    const rnqp = await connectWithWatcher();
+    welcomeAsOwner(['peer-b']);
+    rnqp.__cast.setAudioRoute(BT_JBL);
+    rnqp.__cast.setAudioRoute({
+      kind: 'bluetoothA2DP',
+      name: 'Sony SRS',
+      identifier: '',
+      isExternal: true,
+      isSystemManaged: true,
+    });
+    expect(probes()).toHaveLength(0);
+  });
+
+  it('Cast-Session-Tod mit networkLoss probt die Peers', async () => {
+    const rnqp = await connectWithWatcher();
+    welcomeAsOwner(['peer-b']);
+    rnqp.__cast.setReceivers([CC_RECEIVER]);
+    rnqp.__cast.setRoute({
+      castProtocol: 'chromecast',
+      receiverId: 'chromecast:abc',
+      name: 'Living Room',
+      iconHint: 'speaker',
+      protocolVersion: '',
+    });
+    expect(probes()).toHaveLength(0);
+
+    rnqp.__cast.emitSessionDied({ receiverId: 'chromecast:abc', reason: 'networkLoss' });
+    const sent = probes();
+    expect(sent).toHaveLength(1);
+    expect(sent[0].payload.route).toEqual({
+      name: 'Living Room',
+      modelName: 'Google Home',
+      protocol: 'chromecast',
+    });
+  });
+
+  it('bewusstes Trennen (userDisconnect) löst nichts aus', async () => {
+    const rnqp = await connectWithWatcher();
+    welcomeAsOwner(['peer-b']);
+    rnqp.__cast.setReceivers([CC_RECEIVER]);
+    rnqp.__cast.setRoute({
+      castProtocol: 'chromecast',
+      receiverId: 'chromecast:abc',
+      name: 'Living Room',
+      iconHint: 'speaker',
+      protocolVersion: '',
+    });
+    rnqp.__cast.emitSessionDied({ receiverId: 'chromecast:abc', reason: 'userDisconnect' });
+    expect(probes()).toHaveLength(0);
+    expect(mockControls.togglePlayPause).not.toHaveBeenCalled();
+  });
+
+  it('Cast-Routen-Wechsel extern→lokal allein triggert nicht (Grund fehlt)', async () => {
+    const rnqp = await connectWithWatcher();
+    welcomeAsOwner(['peer-b']);
+    rnqp.__cast.setReceivers([CC_RECEIVER]);
+    rnqp.__cast.setRoute({
+      castProtocol: 'chromecast',
+      receiverId: 'chromecast:abc',
+      name: 'Living Room',
+      iconHint: 'speaker',
+      protocolVersion: '',
+    });
+    // Route fällt auf lokal — ohne sessionDied-reason bewusst kein Failover
+    rnqp.__cast.setRoute({
+      castProtocol: 'local',
+      receiverId: '',
+      name: 'Phone speaker',
+      iconHint: 'phone',
+      protocolVersion: '',
+    });
+    expect(probes()).toHaveLength(0);
+  });
+});
+
+describe('liveSyncService: hardware-failover (Peer-Seite: Probe + Übernahme)', () => {
+  function sentOf(type: string): any[] {
+    return mockWs.sent.map((raw) => JSON.parse(raw)).filter((m) => m.type === type);
+  }
+
+  function probeResponses(): any[] {
+    return sentOf('signal').filter((m) => m.payload?.kind === 'hwFailoverProbeResponse');
+  }
+
+  async function connectWithWatcher() {
+    service.registerPlayerControls(mockControls);
+    await service.connect();
+    openSocket();
+    service.initLiveSyncService();
+    return require('react-native-queue-player');
+  }
+
+  it('antwortet "active", wenn die eigene OS-Route das Ziel ist', async () => {
+    const rnqp = await connectWithWatcher();
+    rnqp.__cast.setAudioRoute({
+      kind: 'bluetoothA2DP',
+      name: 'JBL Flip',
+      identifier: '',
+      isExternal: true,
+      isSystemManaged: true,
+    });
+    receive({
+      type: 'signal',
+      fromDeviceId: 'peer-a',
+      payload: {
+        kind: 'hwFailoverProbe',
+        requestId: 'req-1',
+        route: { name: 'JBL Flip', modelName: '', protocol: 'bluetooth' },
+      },
+    });
+    await jest.advanceTimersByTimeAsync(0);
+
+    const replies = probeResponses();
+    expect(replies).toHaveLength(1);
+    expect(replies[0].toDeviceId).toBe('peer-a');
+    expect(replies[0].payload.reachable).toBe('active');
+    expect(replies[0].payload.requestId).toBe('req-1');
+    expect(replies[0].payload.battery).toEqual({ level: 0.8, charging: true });
+  });
+
+  it('antwortet "no" für Bluetooth, das die eigene OS-Route nicht ist', async () => {
+    await connectWithWatcher();
+    receive({
+      type: 'signal',
+      fromDeviceId: 'peer-a',
+      payload: {
+        kind: 'hwFailoverProbe',
+        requestId: 'req-1',
+        route: { name: 'JBL Flip', modelName: '', protocol: 'bluetooth' },
+      },
+    });
+    await jest.advanceTimersByTimeAsync(0);
+    expect(probeResponses()[0].payload.reachable).toBe('no');
+  });
+
+  it('antwortet "visible", wenn die Discovery den Receiver kennt, und übernimmt am Ziel', async () => {
+    const rnqp = await connectWithWatcher();
+    rnqp.__cast.setReceivers([
+      {
+        id: 'chromecast:abc',
+        castProtocol: 'chromecast',
+        name: 'Living Room',
+        iconHint: 'speaker',
+        capabilities: {},
+        protocolVersion: '',
+        modelName: 'Google Home',
+      },
+    ]);
+    receive({
+      type: 'signal',
+      fromDeviceId: 'peer-a',
+      payload: {
+        kind: 'hwFailoverProbe',
+        requestId: 'req-2',
+        route: { name: 'Living Room', modelName: 'Google Home', protocol: 'chromecast' },
+      },
+    });
+    await jest.advanceTimersByTimeAsync(0);
+    expect(probeResponses()[0].payload.reachable).toBe('visible');
+
+    // Grant: erst D selbst verbinden, dann die Session fortsetzen
+    mockApi = {
+      getSong: async () => ({ status: 'ok', song: { id: 'track-42' } }),
+    };
+    receive({
+      type: 'takeover_granted',
+      sessionId: 'default',
+      epoch: 2,
+      activeDeviceId: 'device-uuid-1',
+      trackId: 'track-42',
+      positionMs: 1000,
+      positionServerTs: Date.now(),
+      isPlaying: true,
+      queue: ['track-42'],
+      queueIndex: 0,
+      resume: true,
+    });
+    await jest.advanceTimersByTimeAsync(0);
+
+    expect(rnqp.Cast.connect).toHaveBeenCalledWith('chromecast:abc');
+    expect(mockControls.restoreServerQueue).toHaveBeenCalledWith(
+      [{ id: 'track-42' }],
+      0,
+      expect.any(Number),
+    );
+  });
+
+  it('lehnt die Übernahme ab, wenn der Connect zum Ziel misslingt', async () => {
+    const rnqp = await connectWithWatcher();
+    rnqp.__cast.setReceivers([
+      {
+        id: 'chromecast:abc',
+        castProtocol: 'chromecast',
+        name: 'Living Room',
+        iconHint: 'speaker',
+        capabilities: {},
+        protocolVersion: '',
+        modelName: 'Google Home',
+      },
+    ]);
+    rnqp.Cast.connect.mockRejectedValueOnce(new Error('connect failed'));
+    receive({
+      type: 'signal',
+      fromDeviceId: 'peer-a',
+      payload: {
+        kind: 'hwFailoverProbe',
+        requestId: 'req-3',
+        route: { name: 'Living Room', modelName: 'Google Home', protocol: 'chromecast' },
+      },
+    });
+    await jest.advanceTimersByTimeAsync(0);
+
+    receive({
+      type: 'takeover_granted',
+      sessionId: 'default',
+      epoch: 2,
+      activeDeviceId: 'device-uuid-1',
+      trackId: 'track-42',
+      positionMs: 1000,
+      positionServerTs: Date.now(),
+      isPlaying: true,
+      queue: ['track-42'],
+      queueIndex: 0,
+      resume: true,
+    });
+    await jest.advanceTimersByTimeAsync(0);
+
+    expect(rnqp.Cast.connect).toHaveBeenCalledWith('chromecast:abc');
+    expect(mockControls.restoreServerQueue).not.toHaveBeenCalled();
+  });
+
+  it('Handoff ohne Probe-Kontext bleibt beim normalen Resume', async () => {
+    const rnqp = await connectWithWatcher();
+    mockApi = {
+      getSong: async () => ({ status: 'ok', song: { id: 'track-42' } }),
+    };
+    receive({
+      type: 'takeover_granted',
+      sessionId: 'default',
+      epoch: 2,
+      activeDeviceId: 'device-uuid-1',
+      trackId: 'track-42',
+      positionMs: 1000,
+      positionServerTs: Date.now(),
+      isPlaying: true,
+      queue: ['track-42'],
+      queueIndex: 0,
+      resume: true,
+    });
+    await jest.advanceTimersByTimeAsync(0);
+    expect(rnqp.Cast.connect).not.toHaveBeenCalled();
+    expect(mockControls.restoreServerQueue).toHaveBeenCalled();
+  });
+});
+
+describe('liveSyncService: hardware-failover (Regel 2: niedriger Akku gibt ab)', () => {
+  const BT_JBL = {
+    kind: 'bluetoothA2DP',
+    name: 'JBL Flip',
+    identifier: '',
+    isExternal: true,
+    isSystemManaged: true,
+  };
+
+  function sentOf(type: string): any[] {
+    return mockWs.sent.map((raw) => JSON.parse(raw)).filter((m) => m.type === type);
+  }
+
+  function probes(): any[] {
+    return sentOf('signal').filter((m) => m.payload?.kind === 'hwFailoverProbe');
+  }
+
+  function welcomeAsOwner(peerIds: string[] = []): void {
+    receive({
+      type: 'welcome',
+      group: {
+        activeDeviceId: 'device-uuid-1',
+        epoch: 1,
+        trackId: 'track-42',
+        positionMs: 1000,
+        positionServerTs: Date.now(),
+        isPlaying: true,
+        volume: null,
+        queue: ['track-42'],
+        queueIndex: 0,
+        devices: [
+          { deviceId: 'device-uuid-1', deviceName: 'Pixel 8', lastSeen: Date.now() },
+          ...peerIds.map((id) => ({ deviceId: id, deviceName: id, lastSeen: Date.now() })),
+        ],
+      },
+    });
+  }
+
+  async function connectWithWatcher() {
+    await service.connect();
+    openSocket();
+    service.initLiveSyncService();
+    return require('react-native-queue-player');
+  }
+
+  it('unter 10% im Akkubetrieb: Probe mit Auto-Handoff-Fallback, Übergabe ohne Ziel', async () => {
+    const rnqp = await connectWithWatcher();
+    welcomeAsOwner(['peer-b', 'peer-c']);
+    rnqp.__cast.setAudioRoute(BT_JBL);
+
+    mockPowerState.batteryLevel = 0.05;
+    mockPowerState.batteryState = 1; // UNPLUGGED
+    mockBatteryListeners[0]({ batteryLevel: 0.05 });
+    await jest.advanceTimersByTimeAsync(0);
+
+    expect(probes()).toHaveLength(2);
+    // Kein Peer erreicht D → Auto-Handoff (Variante 4): relay wählt das Ziel
+    await jest.advanceTimersByTimeAsync(5000);
+    const handoffs = sentOf('handoff_request');
+    expect(handoffs).toHaveLength(1);
+    expect(handoffs[0].targetDeviceId).toBeUndefined();
+    expect(handoffs[0].resume).toBe(true);
+  });
+
+  it('unter 10% ohne geteiltes Ziel: direkter Auto-Handoff ohne Probe', async () => {
+    await connectWithWatcher();
+    welcomeAsOwner(['peer-b']);
+
+    mockPowerState.batteryLevel = 0.07;
+    mockPowerState.batteryState = 1;
+    mockBatteryListeners[0]({ batteryLevel: 0.07 });
+    await jest.advanceTimersByTimeAsync(0);
+
+    expect(probes()).toHaveLength(0);
+    const handoffs = sentOf('handoff_request');
+    expect(handoffs).toHaveLength(1);
+    expect(handoffs[0].targetDeviceId).toBeUndefined();
+  });
+
+  it('am Netzstrom oder über der Schwelle: keine Abgabe', async () => {
+    await connectWithWatcher();
+    welcomeAsOwner(['peer-b']);
+
+    // charging (default) — auch unter 10% keine Abgabe
+    mockPowerState.batteryLevel = 0.05;
+    mockPowerState.batteryState = 2; // CHARGING
+    mockBatteryListeners[0]({ batteryLevel: 0.05 });
+    await jest.advanceTimersByTimeAsync(0);
+
+    // Akkubetrieb, aber über der Schwelle
+    mockPowerState.batteryLevel = 0.5;
+    mockPowerState.batteryState = 1;
+    mockBatteryListeners[0]({ batteryLevel: 0.5 });
+    await jest.advanceTimersByTimeAsync(0);
+
+    expect(probes()).toHaveLength(0);
+    expect(sentOf('handoff_request')).toHaveLength(0);
+  });
+
+  it('löst pro Unterschreiten nur einmal aus (re-arm beim Laden)', async () => {
+    await connectWithWatcher();
+    welcomeAsOwner(['peer-b']);
+
+    mockPowerState.batteryLevel = 0.05;
+    mockPowerState.batteryState = 1;
+    mockBatteryListeners[0]({ batteryLevel: 0.05 });
+    await jest.advanceTimersByTimeAsync(0);
+    expect(sentOf('handoff_request')).toHaveLength(1);
+
+    // Zweites Event unter der Schwelle: Cooldown/Arming verhindern Spam
+    mockBatteryListeners[0]({ batteryLevel: 0.04 });
+    await jest.advanceTimersByTimeAsync(0);
+    expect(sentOf('handoff_request')).toHaveLength(1);
+  });
+});
+
