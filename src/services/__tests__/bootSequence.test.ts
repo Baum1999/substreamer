@@ -38,6 +38,14 @@ jest.mock('../../store/migrationStore', () => ({
   migrationStore: { getState: () => ({ setCompletedVersion: mockSetCompletedVersion }) },
 }));
 
+let mockReidRequired = false;
+let mockProbe: Promise<void> | null = null;
+const mockRunReid = jest.fn(() => Promise.resolve());
+const recordReid = () => mockRunReid.mockImplementationOnce(() => { order.push('reid'); return Promise.resolve(); });
+jest.mock('../navidromeReid/reidMarker', () => ({ isReidRequired: () => mockReidRequired }));
+jest.mock('../navidromeReid/reidProbe', () => ({ probeServerVersion: () => mockProbe }));
+jest.mock('../navidromeReid/runNavidromeReid', () => ({ runNavidromeReidIfNeeded: () => mockRunReid() }));
+
 let mockKvValue: string | null = null;
 jest.mock('../../store/persistence', () => ({
   kvStorageSync: { getItem: () => mockKvValue },
@@ -54,6 +62,9 @@ beforeEach(() => {
   order.length = 0;
   mockPendingTasks = [];
   mockKvValue = null;
+  mockReidRequired = false;
+  mockProbe = null;
+  mockRunReid.mockClear();
   mockRunMigrations.mockClear();
   mockHydrateAlbumLists.mockClear();
   mockRehydrateAllStores.mockClear();
@@ -63,6 +74,31 @@ beforeEach(() => {
 });
 
 describe('ensureBootHydration', () => {
+  it('waits for the version probe, then decides the re-key, before hydrating', async () => {
+    recordReid();
+    mockProbe = Promise.resolve().then(() => { order.push('probe'); });
+
+    await ensureBootHydration();
+
+    expect(order).toEqual([
+      'migrations',
+      'probe',
+      'reid',
+      'albumLists',
+      'rehydrateAllStores',
+      'awaitKvHydration',
+    ]);
+  });
+
+  it('leaves hydration to the re-key while it is required', async () => {
+    recordReid();
+    mockReidRequired = true;
+
+    await ensureBootHydration();
+
+    expect(order).toEqual(['migrations', 'reid', 'awaitKvHydration']);
+  });
+
   it('runs migrations before any store hydration', async () => {
     await ensureBootHydration();
 
