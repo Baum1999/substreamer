@@ -1029,6 +1029,7 @@
   "liveSyncEnable": "Live Sync aktivieren",
   "liveSyncEnableDescription": "Wiedergabe in Echtzeit mit anderen Ger\u00e4ten deines Kontos synchronisieren",
   "liveSyncConnected": "Verbunden",
+  "liveSyncUpdateWarning": "Dieses Gerät nutzt ein veraltetes LiveSync-Protokoll (v{{your}}, aktuell v{{current}}). Bitte App-Update durchführen.",
   "liveSyncDisconnected": "Getrennt",
   "liveSyncActiveDevice": "Spielt auf",
   "liveSyncThisDevice": "Diesem Ger\u00e4t",

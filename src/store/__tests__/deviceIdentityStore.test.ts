@@ -151,3 +151,32 @@ describe('getDeviceShortId', () => {
     expect(getDeviceShortId()).toBe('12345');
   });
 });
+
+describe('deviceIdentityStore — deviceSecret', () => {
+  it('starts empty until first use', () => {
+    const { deviceIdentityStore } = require('../deviceIdentityStore');
+    expect(deviceIdentityStore.getState().deviceSecret).toBe('');
+  });
+});
+
+describe('getOrCreateDeviceSecret', () => {
+  it('generates and persists a secret on first call', () => {
+    const { getOrCreateDeviceSecret, deviceIdentityStore } = require('../deviceIdentityStore');
+    const secret = getOrCreateDeviceSecret();
+    expect(secret).not.toBe('');
+    expect(deviceIdentityStore.getState().deviceSecret).toBe(secret);
+  });
+
+  it('returns the same secret on repeated calls', () => {
+    const { getOrCreateDeviceSecret } = require('../deviceIdentityStore');
+    const first = getOrCreateDeviceSecret();
+    const second = getOrCreateDeviceSecret();
+    expect(second).toBe(first);
+  });
+
+  it('does not regenerate an existing (e.g. migrated-in) secret', () => {
+    const { getOrCreateDeviceSecret, deviceIdentityStore } = require('../deviceIdentityStore');
+    deviceIdentityStore.setState({ deviceSecret: 'already-set-secret' });
+    expect(getOrCreateDeviceSecret()).toBe('already-set-secret');
+  });
+});

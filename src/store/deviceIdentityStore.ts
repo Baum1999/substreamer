@@ -9,9 +9,15 @@ import { kvStorage } from './persistence';
 /**
  * Device identity for backup tagging + cross-device matching.
  *
- * Three independent fields, each serving a distinct purpose:
+ * Four independent fields, each serving a distinct purpose:
  *   - `deviceId`     — UUID generated once on first launch. Canonical match
  *                      key. Survives any user-side rename. Never changes.
+ *   - `deviceSecret` — Random token generated once on first launch, used
+ *                      only for LiveSync (PROTOCOL.md "Geräte-Bindung"):
+ *                      binds `deviceId` to this installation so no other
+ *                      authenticated connection of the same Navidrome user
+ *                      can claim it. Not a user password, never shown in
+ *                      the UI, never logged.
  *   - `deviceName`   — `Device.deviceName` from `expo-device`. On Android
  *                      this is the user-customisable OS name (e.g.
  *                      "Greg's Pixel"). On iOS 16+ it's the generic
@@ -26,6 +32,7 @@ import { kvStorage } from './persistence';
  */
 interface DeviceIdentityState {
   deviceId: string;
+  deviceSecret: string;
   deviceName: string | null;
   deviceLabel: string;
   /** True once the user has explicitly edited the label. Gates auto-overwrite. */
@@ -40,6 +47,15 @@ interface DeviceIdentityState {
   ensureDefaultLabel: () => void;
 }
 
+/**
+ * High-entropy random token for LiveSync's device-secret binding. Not a
+ * password, so a plain random UUID (122 bits) is more than enough entropy -
+ * concatenated once more for headroom since it is a long-lived bearer token.
+ */
+function generateDeviceSecret(): string {
+  return `${Crypto.randomUUID()}${Crypto.randomUUID()}`;
+}
+
 function deriveDefaultLabel(): string {
   const model = Device.modelName;
   if (model) return i18n.t('deviceLabelDefault', { model });
@@ -50,6 +66,11 @@ export const deviceIdentityStore = create<DeviceIdentityState>()(
   persist(
     (set, get) => ({
       deviceId: Crypto.randomUUID(),
+      // Empty until getOrCreateDeviceSecret() lazily fills it (see below) -
+      // generating it eagerly here would risk it never getting persisted for
+      // installs that already have a deviceId but no deviceSecret in storage
+      // and whose next set() call doesn't happen to touch this field.
+      deviceSecret: '',
       deviceName: Device.deviceName ?? null,
       deviceLabel: deriveDefaultLabel(),
       deviceLabelUserSet: false,
@@ -76,6 +97,7 @@ export const deviceIdentityStore = create<DeviceIdentityState>()(
       storage: createJSONStorage(() => kvStorage),
       partialize: (state) => ({
         deviceId: state.deviceId,
+        deviceSecret: state.deviceSecret,
         deviceName: state.deviceName,
         deviceLabel: state.deviceLabel,
         deviceLabelUserSet: state.deviceLabelUserSet,
@@ -91,4 +113,20 @@ export const deviceIdentityStore = create<DeviceIdentityState>()(
  */
 export function getDeviceShortId(): string {
   return deviceIdentityStore.getState().deviceId.replace(/-/g, '').slice(0, 8);
+}
+
+/**
+ * LiveSync's device-secret (PROTOCOL.md "Geräte-Bindung"), created on first
+ * use and persisted from then on. Lazy instead of eagerly generated in the
+ * store creator so an install upgrading from a pre-deviceSecret version -
+ * which already has a persisted deviceId but no deviceSecret - reliably
+ * gets one written to storage the first time LiveSync connects, regardless
+ * of whether anything else happens to call set() first.
+ */
+export function getOrCreateDeviceSecret(): string {
+  const existing = deviceIdentityStore.getState().deviceSecret;
+  if (existing) return existing;
+  const secret = generateDeviceSecret();
+  deviceIdentityStore.setState({ deviceSecret: secret });
+  return secret;
 }

@@ -79,6 +79,8 @@ interface LiveSyncState {
   sessionId: string;
   /** WebSocket zum Relay offen. */
   connected: boolean;
+  /** PROTOCOL.md v2.0: Relay meldet ein veraltetes Protokoll (update_warning). */
+  updateWarning: { yourVersion: number; currentVersion: number } | null;
   /** Dieses Gerät ist Owner (aktive Wiedergabequelle) der abonnierten Session. */
   isOwner: boolean;
   /** Letzter bekannter Zustand der abonnierten Session; null vor dem ersten welcome. */
@@ -91,6 +93,7 @@ interface LiveSyncState {
   setEnabled: (enabled: boolean) => void;
   setSessionId: (sessionId: string) => void;
   setConnected: (connected: boolean) => void;
+  setUpdateWarning: (warning: { yourVersion: number; currentVersion: number } | null) => void;
   setOwner: (isOwner: boolean) => void;
   setGroup: (group: LiveSyncGroupState) => void;
   setSessions: (sessions: LiveSyncSessionSummary[]) => void;
@@ -103,6 +106,7 @@ interface LiveSyncState {
 
 const runtimeState = {
   connected: false,
+  updateWarning: null as { yourVersion: number; currentVersion: number } | null,
   isOwner: false,
   group: null as LiveSyncGroupState | null,
   sessions: [] as LiveSyncSessionSummary[],
@@ -119,6 +123,7 @@ export const liveSyncStore = create<LiveSyncState>()(
       setEnabled: (enabled) => set({ enabled }),
       setSessionId: (sessionId) => set({ sessionId }),
       setConnected: (connected) => set({ connected }),
+      setUpdateWarning: (updateWarning) => set({ updateWarning }),
       setOwner: (isOwner) => set({ isOwner }),
       setGroup: (group) => set({ group }),
       setSessions: (sessions) => set({ sessions }),

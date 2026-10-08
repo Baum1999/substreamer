@@ -21,6 +21,7 @@ export function LiveSyncCard() {
   const connected = liveSyncStore((s) => s.connected);
   const isOwner = liveSyncStore((s) => s.isOwner);
   const group = liveSyncStore((s) => s.group);
+  const updateWarning = liveSyncStore((s) => s.updateWarning);
 
   const ownerDevice = group?.devices.find((d) => d.deviceId === group.activeDeviceId) ?? null;
   const deviceNames = group?.devices.map((d) => d.deviceName).join(', ') ?? '';
@@ -61,6 +62,17 @@ export function LiveSyncCard() {
                 </Text>
               </View>
             </View>
+
+            {updateWarning && (
+              <View style={[styles.statusRow, { borderBottomColor: colors.border }]}>
+                <Text style={[styles.toggleHint, { color: colors.textSecondary }]}>
+                  {t('liveSyncUpdateWarning', {
+                    your: updateWarning.yourVersion,
+                    current: updateWarning.currentVersion,
+                  })}
+                </Text>
+              </View>
+            )}
 
             {group && (
               <View style={[styles.infoRow, { borderBottomColor: colors.border }]}>

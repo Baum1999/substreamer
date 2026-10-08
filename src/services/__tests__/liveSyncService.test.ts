@@ -116,6 +116,7 @@ jest.mock('../../store/authStore', () => ({
 
 jest.mock('../../store/deviceIdentityStore', () => ({
   deviceIdentityStore: { getState: () => mockIdentityState },
+  getOrCreateDeviceSecret: jest.fn(() => 'mock-device-secret'),
 }));
 
 jest.mock('../../store/playerStore', () => ({
@@ -133,6 +134,12 @@ jest.mock('../subsonicService', () => ({
   getApi: jest.fn(() => mockApi),
   normalizeServerUrl: (url: string) => url,
 }));
+
+// WebRTC-Mesh (PROTOCOL.md v1.3): Fake statt natives Modul — ohne Mock würde
+// LivesyncMesh.create() null liefern und der P2P-Pfad bliebe ungetestet.
+jest.mock('react-native-webrtc', () =>
+  require('../../test-utils/fakeWebRtc').webRtcModule,
+);
 
 // --- WebSocket-Mock ---
 
@@ -231,6 +238,8 @@ describe('liveSyncService (v1.1)', () => {
     openSocket();
     const hello = lastSent();
     expect(hello.type).toBe('hello');
+    expect(hello.client).toBe('substreamer');
+    expect(hello.version).toBe(2);
     expect(hello.deviceId).toBe('device-uuid-1');
     expect(hello.deviceName).toBe('Pixel 8');
     // token/salt-Auth (legacyAuth=false)
@@ -420,6 +429,18 @@ describe('liveSyncService (v1.1)', () => {
     expect(mockLiveSyncState.setConnected).toHaveBeenCalledWith(false);
 
     // Kein Reconnect-Timer: Zeit verstreichen lassen, nichts passieren lassen
+    jest.advanceTimersByTime(120000);
+    expect(global.WebSocket).toHaveBeenCalledTimes(1);
+  });
+
+  it('geraete-secret-mismatch trennt und verhindert automatische neuverbindung', async () => {
+    await service.connect();
+    openSocket();
+
+    receive({ type: 'error', message: 'device secret mismatch' });
+    expect(mockWs.closed).toBe(true);
+    expect(mockLiveSyncState.setConnected).toHaveBeenCalledWith(false);
+
     jest.advanceTimersByTime(120000);
     expect(global.WebSocket).toHaveBeenCalledTimes(1);
   });
@@ -1541,3 +1562,223 @@ describe('liveSyncService: hardware-failover (Regel 2: niedriger Akku gibt ab)',
   });
 });
 
+
+describe('liveSyncService P2P-Data-Plane (v1.3)', () => {
+  const PEER_ID = 'peer-999';
+
+  /** Frische Fake-Modul-Instanz — dieselbe, die der Service per Mock bekommt. */
+  function fakeWebRtc(): typeof import('../../test-utils/fakeWebRtc') {
+    return require('../../test-utils/fakeWebRtc');
+  }
+
+  function signalsOf(): any[] {
+    return mockWs.sent.map((raw) => JSON.parse(raw)).filter((m) => m.type === 'signal');
+  }
+
+  function sentOf(type: string): any[] {
+    return mockWs.sent.map((raw) => JSON.parse(raw)).filter((m) => m.type === type);
+  }
+
+  function welcomeWith(owner: string, peers: string[]): void {
+    receive({
+      type: 'welcome',
+      group: {
+        activeDeviceId: owner,
+        epoch: 1,
+        trackId: 'track-42',
+        positionMs: 1000,
+        positionServerTs: Date.now(),
+        isPlaying: false,
+        volume: null,
+        queue: null,
+        queueIndex: null,
+        devices: [
+          { deviceId: 'device-uuid-1', deviceName: 'Pixel 8', lastSeen: Date.now() },
+          ...peers.map((id) => ({ deviceId: id, deviceName: id, lastSeen: Date.now() })),
+        ],
+      },
+    });
+  }
+
+  async function flushMicrotasks(ticks = 12): Promise<void> {
+    for (let i = 0; i < ticks; i++) await Promise.resolve();
+  }
+
+  /** Offer abwarten und die (simulierte) Answer des Peers einspeisen. */
+  async function completeHandshake(peerId: string): Promise<void> {
+    await flushMicrotasks();
+    const offer = signalsOf().find(
+      (m) => m.toDeviceId === peerId && m.payload?.kind === 'offer',
+    );
+    expect(offer).toBeDefined();
+    receive({
+      type: 'signal',
+      fromDeviceId: peerId,
+      payload: { kind: 'answer', description: { sdp: 'v=0 fake answer', type: 'answer' } },
+    });
+    await flushMicrotasks();
+  }
+
+  function initiatorChannel(label: string) {
+    const initiator = fakeWebRtc().FakeRTCPeerConnection.instances.find(
+      (pc: { createdChannels: unknown[] }) => pc.createdChannels.length > 0,
+    );
+    if (!initiator) throw new Error('no initiator peer connection');
+    const channel = initiator.createdChannels.find((c: { label: string }) => c.label === label);
+    if (!channel) throw new Error(`no channel with label ${label}`);
+    return channel;
+  }
+
+  it('begrüßt Peers mit WebRTC-Signaling über das Relay (offer + candidate)', async () => {
+    mockPlayerState.playbackState = 'paused';
+    await service.connect();
+    openSocket();
+    welcomeWith(PEER_ID, [PEER_ID]);
+    await flushMicrotasks();
+
+    // 'device-uuid-1' < 'peer-999': dieses Gerät ist Initiator (Glare-Regel).
+    const kinds = signalsOf()
+      .filter((m) => m.toDeviceId === PEER_ID)
+      .map((m) => m.payload.kind);
+    expect(kinds).toContain('offer');
+    expect(kinds).toContain('candidate');
+  });
+
+  it('fährt Kommandos bevorzugt über den Mesh statt über das Relay', async () => {
+    service.registerPlayerControls(mockControls);
+    mockPlayerState.playbackState = 'paused';
+    await service.connect();
+    openSocket();
+    welcomeWith(PEER_ID, [PEER_ID]);
+    await completeHandshake(PEER_ID);
+
+    service.sendCommand('play');
+
+    // Nicht über das Relay geschickt...
+    expect(sentOf('command')).toHaveLength(0);
+    // ...sondern über den DataChannel, mit dem type-Feld für parseMeshMessage.
+    const sent = initiatorChannel('livesync-command').sent.map((raw: string) =>
+      JSON.parse(raw),
+    );
+    expect(sent).toContainEqual({ type: 'command', action: 'play' });
+  });
+
+  it('fällt ohne offenen Mesh-Kanal auf das Relay zurück', async () => {
+    service.registerPlayerControls(mockControls);
+    mockPlayerState.playbackState = 'paused';
+    await service.connect();
+    openSocket();
+    welcomeWith(PEER_ID, [PEER_ID]);
+    await flushMicrotasks(); // Offer raus, aber keine Answer: Kanal zu
+
+    service.sendCommand('play');
+    expect(sentOf('command')).toHaveLength(1);
+  });
+
+  it('broadcastet als Owner den P2P-State alle 500ms direkt an die Peers', async () => {
+    service.registerPlayerControls(mockControls);
+    mockPlayerState.playbackState = 'playing';
+    await service.connect();
+    openSocket();
+    welcomeWith('device-uuid-1', [PEER_ID]);
+    await completeHandshake(PEER_ID);
+
+    await jest.advanceTimersByTimeAsync(500);
+    const states = initiatorChannel('livesync-state').sent.map((raw: string) =>
+      JSON.parse(raw),
+    );
+    expect(states.length).toBeGreaterThan(0);
+    expect(states[0]).toMatchObject({
+      type: 'state',
+      epoch: 1,
+      activeDeviceId: 'device-uuid-1',
+      trackId: 'track-42',
+      positionMs: 12500,
+      isPlaying: true,
+    });
+    expect(typeof states[0].positionTs).toBe('number');
+    // Erste Aussendung trägt die Queue (eigenes Dirty-Flag des P2P-Wegs)...
+    expect(states[0].queue).toEqual(['track-42', 'track-43']);
+    expect(states[0].queueIndex).toBe(0);
+
+    // ...unveränderte Queue bleibt beim nächsten Tick aus.
+    await jest.advanceTimersByTimeAsync(500);
+    const statesAfter = initiatorChannel('livesync-state').sent.map(
+      (raw: string) => JSON.parse(raw),
+    );
+    expect(statesAfter[statesAfter.length - 1].queue).toBeUndefined();
+  });
+
+  it('schätzt den Uhren-Offset zum Owner per clock_ping', async () => {
+    service.registerPlayerControls(mockControls);
+    mockPlayerState.playbackState = 'paused';
+    await service.connect();
+    openSocket();
+    welcomeWith(PEER_ID, [PEER_ID]);
+    await completeHandshake(PEER_ID);
+
+    await jest.advanceTimersByTimeAsync(10_000);
+    const pings = initiatorChannel('livesync-command').sent.map((raw: string) =>
+      JSON.parse(raw),
+    );
+    expect(pings).toContainEqual(expect.objectContaining({ type: 'clock_ping' }));
+
+    // Die passende clock_pong wird verarbeitet (falsche t0 blieben folgenlos).
+    const t0 = pings.find((p: { type: string }) => p.type === 'clock_ping').t0;
+    expect(() =>
+      initiatorChannel('livesync-command').onmessage!({
+        data: JSON.stringify({ type: 'clock_pong', t0, t1: Date.now() + 40 }),
+      }),
+    ).not.toThrow();
+  });
+
+  it('führt P2P-Kommandos wie command_forward aus (Owner)', async () => {
+    service.registerPlayerControls(mockControls);
+    mockPlayerState.playbackState = 'playing';
+    await service.connect();
+    openSocket();
+    welcomeWith('device-uuid-1', [PEER_ID]);
+    await completeHandshake(PEER_ID);
+
+    expect(mockControls.skipToNext).not.toHaveBeenCalled();
+    initiatorChannel('livesync-command').onmessage!({
+      data: JSON.stringify({ type: 'command', action: 'next' }),
+    });
+    expect(mockControls.skipToNext).toHaveBeenCalledTimes(1);
+  });
+
+  it('ignoriert P2P-Kommandos als Betrachter (nur der Owner führt aus)', async () => {
+    service.registerPlayerControls(mockControls);
+    mockPlayerState.playbackState = 'paused';
+    await service.connect();
+    openSocket();
+    welcomeWith(PEER_ID, [PEER_ID]);
+    await completeHandshake(PEER_ID);
+
+    initiatorChannel('livesync-command').onmessage!({
+      data: JSON.stringify({ type: 'command', action: 'next' }),
+    });
+    expect(mockControls.skipToNext).not.toHaveBeenCalled();
+  });
+
+  it('schließt den Mesh beim Abschalten von Live-Sync', async () => {
+    service.registerPlayerControls(mockControls);
+    mockPlayerState.playbackState = 'paused';
+    await service.connect();
+    openSocket();
+    welcomeWith(PEER_ID, [PEER_ID]);
+    await completeHandshake(PEER_ID);
+
+    const pc = fakeWebRtc().FakeRTCPeerConnection.instances.find(
+      (candidate: { createdChannels: unknown[] }) => candidate.createdChannels.length > 0,
+    );
+    if (!pc) throw new Error('no initiator peer connection');
+    expect(pc.closed).toBe(false);
+
+    service.toggleLiveSync(false);
+    expect(pc.closed).toBe(true);
+    for (const channel of pc.createdChannels) {
+      expect(channel.readyState).toBe('closed');
+    }
+  });
+});

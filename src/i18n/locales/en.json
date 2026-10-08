@@ -1174,6 +1174,7 @@
   "liveSyncEnable": "Enable Live Sync",
   "liveSyncEnableDescription": "Sync playback in real-time with other devices on your account",
   "liveSyncConnected": "Connected",
+  "liveSyncUpdateWarning": "This device uses an outdated LiveSync protocol (v{{your}}, current v{{current}}). Please update the app.",
   "liveSyncDisconnected": "Disconnected",
   "liveSyncActiveDevice": "Playing on",
   "liveSyncThisDevice": "This device",

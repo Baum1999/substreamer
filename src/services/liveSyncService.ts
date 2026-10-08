@@ -22,6 +22,11 @@
  * utils/hwFailover.ts) übernimmt nahtlos und verbindet D selbst. Ein Gerät
  * mit niedrigem Akku gibt die Session proaktiv ab (Regel 2, Auto-Handoff).
  *
+ * P2P-Data-Plane (v1.3, wie in Feishin): Kommandos und State laufen bevorzugt
+ * direkt zwischen den Geräten über WebRTC DataChannels (liveSyncMesh.ts);
+ * das Relay macht nur Auth, Epoch-Arbitrierung, Signaling und Fallback. Ohne
+ * natives WebRTC-Modul bleibt alles beim Relay-Weg wie vor v1.3.
+ *
  * Spieler-Anbindung: playerService registriert seine Steuerfunktionen per
  * registerPlayerControls() (Import-Richtung bewusst nur playerService →
  * hier, kein zirkulärer Import).
@@ -33,7 +38,7 @@ import { Cast, getCastManager } from 'react-native-queue-player';
 import type { AudioRoute, CastReceiver, CastRoute } from 'react-native-queue-player';
 
 import { authStore } from '../store/authStore';
-import { deviceIdentityStore } from '../store/deviceIdentityStore';
+import { deviceIdentityStore, getOrCreateDeviceSecret } from '../store/deviceIdentityStore';
 import {
   DEFAULT_SESSION_ID,
   liveSyncStore,
@@ -52,6 +57,8 @@ import {
   type HwFailoverRoute,
 } from '../utils/hwFailover';
 import { audioRouteToHardwareRoute, hardwareRouteKey } from '../utils/hardwareRoutes';
+import { LivesyncMesh, type MeshMessageEvent } from './liveSyncMesh';
+import { parseMeshMessage } from './liveSyncValidate';
 import { getApi, normalizeServerUrl } from './subsonicService';
 import type { Child } from './subsonicService';
 import { withTimeout } from '../utils/withTimeout';
@@ -74,6 +81,14 @@ const HW_ACCEPT_VALIDITY_MS = 60000;
 const HW_FAILOVER_COOLDOWN_MS = 15000;
 /** Hardware-Failover: Route darf auch dann noch als "verloren beim Spielen" zählen, wenn der OS-Verlust die Wiedergabe schon pausiert hat. */
 const HW_LOSS_PLAYING_WINDOW_MS = 10000;
+/** P2P-Weg (PROTOCOL.md v1.3): State on-change + alle 500ms direkt an die Peers, */
+const P2P_STATE_INTERVAL_MS = 500;
+/** P2P-Weg: Uhren-Offset zum Owner periodisch schätzen (RTT/2-Methode). */
+const P2P_CLOCK_SYNC_INTERVAL_MS = 10000;
+/** P2P-Weg: größte plausible clock_ping-RTT — darüber ist die Schätzung unbrauchbar. */
+const MAX_CLOCK_RTT_MS = 5000;
+/** Protokollversion, die dieser Client spricht (PROTOCOL.md v2.0, hello-Pflichtfeld). */
+const PROTOCOL_VERSION = 2;
 
 /** Steuerfunktionen des Players, von playerService registriert. */
 export interface LiveSyncPlayerControls {
@@ -547,8 +562,12 @@ let isOwner = false;
 let suppressAutoTakeoverUntil = 0;
 /** Queue-Darstellung des letzten gesendeten Heartbeats (null = noch nichts gesendet). */
 let lastSentQueueKey: string | null = null;
-/** Nach Duplikat-Kick (PROTOCOL.md) nicht automatisch neu verbinden. */
-let blockedByDuplicateDeviceId = false;
+/**
+ * Nach Duplikat-Kick oder Geräte-Secret-Mismatch (PROTOCOL.md) nicht
+ * automatisch neu verbinden - beides ein Identitätskonflikt um dieselbe
+ * deviceId, den ein Reconnect nicht von selbst löst.
+ */
+let blockedByDeviceConflict = false;
 let playerWatcherUnsubscribe: (() => void) | null = null;
 /**
  * Warum kommt der nächste welcome: session_create, session_switch oder hello
@@ -557,6 +576,106 @@ let playerWatcherUnsubscribe: (() => void) | null = null;
  * nach hello wie gehabt den stummen Play nachholen.
  */
 let sessionWelcomeMode: 'create' | 'switch' | null = null;
+
+// --- P2P-Data-Plane (PROTOCOL.md v1.3): WebRTC-Mesh über DataChannels ---
+
+/**
+ * WebRTC-Mesh — überlebt Relay-Reconnects (ein Mesh pro App-Lauf), Signaling
+ * läuft immer über die jeweils aktuelle WebSocket. null, solange kein
+ * natives WebRTC-Modul verfügbar ist (Expo Go / JS-Only-Umgebung): Dann
+ * bleibt alles beim Relay-Weg.
+ */
+let mesh: LivesyncMesh | null = null;
+/** Gespielter Uhren-Offset zum Owner (Owner-Uhr minus eigene Uhr), für die Positions-Extrapolation von P2P-State (positionTs = Sender-Uhr). */
+let clockOffsetMs = 0;
+/** Letzter ausgesendeter clock_ping; nur die passende Antwort zählt. */
+let pendingClockPing: { deviceId: string; t0: number } | null = null;
+/** Queue-Darstellung des letzten P2P-State-Broadcasts — eigenes Dirty-Flag, das des Relay-Wegs wird nicht konsumiert (und umgekehrt). */
+let lastSentP2PQueueKey: string | null = null;
+let p2pStateTimer: ReturnType<typeof setInterval> | null = null;
+let clockSyncTimer: ReturnType<typeof setInterval> | null = null;
+
+/**
+ * Mesh anlegen (idempotent). Ohne natives WebRTC bleibt mesh null — jeder
+ * P2P-Versuch fällt dann auf den Relay-Weg zurück.
+ */
+function ensureMesh(): void {
+  if (mesh) return;
+  mesh = LivesyncMesh.create({
+    localDeviceId: deviceIdentityStore.getState().deviceId,
+    onMessage: handleMeshMessage,
+    onPeerOpen: () => {
+      // Neuer Peer hat offene Kanäle: einmal die volle Queue nachschicken,
+      // damit spät beigetretene Betrachter sie haben.
+      lastSentP2PQueueKey = null;
+    },
+    onSignal: (toDeviceId, payload) => {
+      send({ type: 'signal', toDeviceId, payload });
+    },
+  });
+}
+
+/**
+ * P2P-Nachricht über einen DataChannel (PROTOCOL.md v1.3). Peers sind nicht
+ * vertrauenswürdig: parseMeshMessage prüft gegen ein festes Schema, alles
+ * Unbekannte wird verworfen.
+ */
+function handleMeshMessage({ data, fromDeviceId }: MeshMessageEvent): void {
+  const msg = parseMeshMessage(data);
+  if (!msg) return;
+
+  switch (msg.type) {
+    case 'clock_ping':
+      // Nur der Owner beantwortet Uhrzeit-Anfragen von Betrachtern.
+      if (!isOwner) return;
+      mesh?.send(fromDeviceId, 'command', {
+        t0: msg.t0,
+        t1: Date.now(),
+        type: 'clock_pong',
+      });
+      return;
+    case 'clock_pong': {
+      // Nur die Antwort auf unseren eigenen ausstehenden Ping, nur vom
+      // Owner, nur mit plausibler RTT.
+      const owner = liveSyncStore.getState().group?.activeDeviceId ?? null;
+      const pending = pendingClockPing;
+      if (
+        !pending ||
+        pending.deviceId !== fromDeviceId ||
+        pending.t0 !== msg.t0 ||
+        fromDeviceId !== owner
+      ) {
+        return;
+      }
+      pendingClockPing = null;
+      const rtt = Date.now() - msg.t0;
+      if (rtt < 0 || rtt > MAX_CLOCK_RTT_MS) return;
+      const offset = msg.t1 + rtt / 2 - Date.now();
+      clockOffsetMs = clockOffsetMs === 0 ? offset : (clockOffsetMs + offset) / 2;
+      return;
+    }
+    case 'command':
+      // Kommando-Ausführung auf dem Owner — identisch für Relay-Weg
+      // (command_forward) und P2P-Weg (command via DataChannel).
+      handleCommandForward(msg.action, msg.value);
+      return;
+    case 'state':
+      // Epoch/Owner entscheidet zentral das Relay (Split-Brain-Schutz,
+      // PROTOCOL.md). P2P-State darf sie NICHT setzen, sonst könnte ein
+      // Peer sich per state zum Owner erklären oder die epoch hochtreiben.
+      // Er wird validiert (parseMeshMessage) und sonst ignoriert — die
+      // Betrachter-UI läuft weiter auf den Relay-State-Broadcasts.
+      return;
+  }
+}
+
+/** Mesh sauber abbauen (Live-Sync aus / App-Ende). */
+function closeMesh(): void {
+  mesh?.close();
+  mesh = null;
+  pendingClockPing = null;
+  lastSentP2PQueueKey = null;
+}
 
 /**
  * Subsonic-Credential-Querystring für hello bauen: `u=...&t=...&s=...`
@@ -620,6 +739,9 @@ function applyGroupState(group: LiveSyncGroupState): void {
   liveSyncStore.getState().setGroup(group);
   prunePeerRoutes(group.devices);
   publishHardwareRoutes();
+  // Geräteliste an den WebRTC-Mesh angleichen (PROTOCOL.md v1.3): Neue
+  // Peers bauen eine Direktverbindung auf, weggegangene werden abgebaut.
+  mesh?.setPeers(group.devices.map((d) => d.deviceId));
 }
 
 /**
@@ -715,10 +837,15 @@ export function switchSession(sessionId: string): void {
 }
 
 /**
- * Fernbefehl an den Owner weiterleiten lassen (PROTOCOL.md: command wird vom
- * Relay an den Owner gereicht, nicht selbst ausgeführt).
+ * Fernbefehl an den Owner: bevorzugt P2P (WebRTC DataChannel, minimale
+ * Latenz), sonst wie bisher über das Relay, das den Befehl an den Owner
+ * reicht (PROTOCOL.md: command wird nicht selbst ausgeführt).
  */
 export function sendCommand(action: RemoteCommandAction, value?: number | string): void {
+  const owner = liveSyncStore.getState().group?.activeDeviceId ?? null;
+  // P2P-Payload braucht wie die Relay-Nachricht das type-Feld — der Empfänger
+  // validiert Mesh-Nachrichten gegen das feste Schema (parseMeshMessage).
+  if (owner && mesh?.send(owner, 'command', { type: 'command', action, value })) return;
   send({ type: 'command', action, value });
 }
 
@@ -944,12 +1071,15 @@ function handleMessage(raw: string): void {
       break;
     case 'signal': {
       // 1:1-Weiterleitung des Relays (PROTOCOL.md v1.3) — Payload uninterpretiert.
-      // Hier laufen die Hardware-Failover-Proben des Owners und die Antworten der Peers.
+      // Hier laufen die WebRTC-Signaling-Payloads (offer/answer/candidate)
+      // und die Hardware-Failover-Proben des Owners samt Antworten.
       const payload = msg.payload;
       if (!payload || typeof payload !== 'object') break;
       if (typeof msg.fromDeviceId !== 'string') break;
       const kind = (payload as { kind?: unknown }).kind;
-      if (kind === HW_FAILOVER_PROBE_KIND) {
+      if (kind === 'offer' || kind === 'answer' || kind === 'candidate') {
+        mesh?.handleSignal(msg.fromDeviceId, payload);
+      } else if (kind === HW_FAILOVER_PROBE_KIND) {
         fireAndForget(
           handleHwFailoverProbe(msg.fromDeviceId, payload as Record<string, unknown>),
           'livesync-hw-probe',
@@ -1006,11 +1136,19 @@ function handleMessage(raw: string): void {
       break;
     case 'error':
       console.warn('[LiveSync] Server error:', msg.message);
-      if (typeof msg.message === 'string' && msg.message.includes('duplicate device id')) {
-        // PROTOCOL.md v1.1: eine neuere Verbindung hat unsere deviceId
-        // übernommen. Nicht automatisch neu verbinden — das würde die andere
-        // Verbindung kicken und einen Endlos-Pingpong erzeugen.
-        blockedByDuplicateDeviceId = true;
+      if (
+        typeof msg.message === 'string' &&
+        (msg.message.includes('duplicate device id') ||
+          msg.message.includes('device secret mismatch'))
+      ) {
+        // PROTOCOL.md v1.1 / "Geräte-Bindung": entweder hat eine neuere
+        // Verbindung unsere deviceId übernommen, oder eine fremde Verbindung
+        // hat versucht, sie ohne (oder mit falschem) deviceSecret zu
+        // beanspruchen und wurde abgelehnt. In beiden Fällen nicht
+        // automatisch neu verbinden — das würde entweder die andere
+        // Verbindung kicken (Endlos-Pingpong) oder gegen einen echten
+        // Kaperungsversuch anrennen, ohne je Erfolg zu haben.
+        blockedByDeviceConflict = true;
         disconnect();
       }
       break;
@@ -1048,6 +1186,42 @@ function startTimers(): void {
   heartbeatTimer = setInterval(() => {
     if (isOwner) sendHeartbeat();
   }, HEARTBEAT_INTERVAL_MS);
+  // P2P-State (v1.3): on-change + alle 500ms direkt an die Peers — das
+  // Relay-Heartbeat bleibt parallel als Liveness-/Fallback-Weg laufen.
+  p2pStateTimer = setInterval(() => {
+    if (!isOwner || !mesh || !mesh.hasOpenPeer()) return;
+    const { currentTrack, currentTrackIndex, playbackState, position, queue } =
+      playerStore.getState();
+    const state: Record<string, unknown> = {
+      type: 'state',
+      epoch,
+      activeDeviceId: deviceIdentityStore.getState().deviceId,
+      trackId: currentTrack?.id ?? null,
+      positionMs: Math.max(0, Math.round(position * 1000)),
+      // Sender-Uhr (nicht Server-Uhr) — Extrapolation beim Betrachter gegen
+      // den per clock_ping geschätzten Uhren-Offset.
+      positionTs: Date.now(),
+      isPlaying: playbackState === 'playing',
+    };
+    // Queue nur mitschicken, wenn sie sich geändert hat — eigenes Dirty-Flag,
+    // getrennt vom Relay-Weg (beide Transporte können unabhängig fallen).
+    const queueKey = JSON.stringify([queue.map((child) => child.id), currentTrackIndex]);
+    if (queueKey !== lastSentP2PQueueKey) {
+      state.queue = queue.map((child) => child.id);
+      state.queueIndex = currentTrackIndex;
+      lastSentP2PQueueKey = queueKey;
+    }
+    mesh.broadcast('state', state);
+  }, P2P_STATE_INTERVAL_MS);
+  // Uhren-Offset zum Owner schätzen (RTT/2-Methode), ca. alle 10s.
+  clockSyncTimer = setInterval(() => {
+    if (!mesh || isOwner) return;
+    const owner = liveSyncStore.getState().group?.activeDeviceId ?? null;
+    if (!owner) return;
+    const t0 = Date.now();
+    pendingClockPing = { deviceId: owner, t0 };
+    mesh.send(owner, 'command', { t0, type: 'clock_ping' });
+  }, P2P_CLOCK_SYNC_INTERVAL_MS);
   pingTimer = setInterval(() => {
     send({ type: 'ping' });
     if (Date.now() - lastPongTime > PONG_TIMEOUT_MS) {
@@ -1062,6 +1236,14 @@ function stopTimers(): void {
   if (heartbeatTimer) {
     clearInterval(heartbeatTimer);
     heartbeatTimer = null;
+  }
+  if (p2pStateTimer) {
+    clearInterval(p2pStateTimer);
+    p2pStateTimer = null;
+  }
+  if (clockSyncTimer) {
+    clearInterval(clockSyncTimer);
+    clockSyncTimer = null;
   }
   if (pingTimer) {
     clearInterval(pingTimer);
@@ -1157,7 +1339,7 @@ function ensureBatteryWatcher(): void {
  */
 export async function connect(): Promise<void> {
   if (!liveSyncStore.getState().enabled) return;
-  if (blockedByDuplicateDeviceId) return;
+  if (blockedByDeviceConflict) return;
   const wsUrl = getSyncServerUrl();
   const credential = await buildCredential();
   if (!wsUrl || !credential) {
@@ -1170,6 +1352,9 @@ export async function connect(): Promise<void> {
 
   const { deviceId, deviceLabel } = deviceIdentityStore.getState();
   reconnectAttempt = 0;
+  // Mesh vor der Verbindung anlegen, damit Signaling sofort durchgeht; er
+  // überlebt Relay-Reconnects (create ist ein No-op, wenn er schon existiert).
+  ensureMesh();
 
   try {
     console.log('[LiveSync] Connecting to:', wsUrl);
@@ -1184,9 +1369,12 @@ export async function connect(): Promise<void> {
       // kennt das Relay sie nicht mehr, fällt es auf "default" zurück.
       send({
         type: 'hello',
+        client: 'substreamer',
+        version: PROTOCOL_VERSION,
         credential,
         deviceId,
         deviceName: deviceLabel,
+        deviceSecret: getOrCreateDeviceSecret(),
         sessionId: liveSyncStore.getState().sessionId,
       });
       startTimers();
@@ -1227,7 +1415,7 @@ export function disconnect(): void {
 
 function scheduleReconnect(): void {
   stopReconnect();
-  if (blockedByDuplicateDeviceId) return;
+  if (blockedByDeviceConflict) return;
   if (!liveSyncStore.getState().enabled) return;
 
   const delay = Math.min(
@@ -1252,11 +1440,12 @@ function stopReconnect(): void {
 export function toggleLiveSync(enabled: boolean): void {
   liveSyncStore.getState().setEnabled(enabled);
   if (enabled) {
-    blockedByDuplicateDeviceId = false;
+    blockedByDeviceConflict = false;
     ensurePlayerWatcher();
     void connect();
   } else {
     setOwnerState(false);
+    closeMesh();
     disconnect();
   }
 }
@@ -1279,6 +1468,7 @@ export function initLiveSyncService(): void {
 /** Aufräumen (App-Ende/Tests). */
 export function cleanupLiveSyncService(): void {
   disconnect();
+  closeMesh();
   if (playerWatcherUnsubscribe) {
     playerWatcherUnsubscribe();
     playerWatcherUnsubscribe = null;
