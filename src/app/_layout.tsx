@@ -67,6 +67,7 @@ import {
   onStartup,
   recoverStalledSync,
 } from '../services/dataSyncService';
+import { startLyricsIndexer } from '../services/lyricsIndexService';
 import { runDataModelUpgradeIfNeeded } from '../services/dataModelUpgradeService';
 import { runLegacyColumnDropIfNeeded } from '../services/legacyColumnDropService';
 import { runLibraryReapIfNeeded } from '../services/libraryReapService';
@@ -258,6 +259,10 @@ async function runDeferredStartup(getCancelled: () => boolean): Promise<void> {
   // so offline imperative callers (lock-screen art, CarPlay snapshot) resolve album-mode
   // cover art without a live DB round-trip. Bounded; on-demand fill covers everything else.
   idleStage('hydrateDownloadedAlbumCoverArt', () => hydrateDownloadedAlbumCoverArt());
+  if (getCancelled()) return;
+
+  // Lyrics search index: crawls song lyrics in the background (Wi-Fi only, see the service).
+  idleStage('lyricsIndexer', () => { startLyricsIndexer(); });
   if (getCancelled()) return;
 
   // Listening analytics: seven aggregate queries over `scrobble_events`, most of them

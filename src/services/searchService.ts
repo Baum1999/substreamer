@@ -12,6 +12,7 @@ import { syncStatusStore } from '../store/syncStatusStore';
 import { connectivityStore } from '../store/connectivityStore';
 import { getDb } from '../store/persistence/db';
 import { hasLocalCorpus, searchAlbums, searchArtists, searchSongs } from '../db/repository/search';
+import { listSongsByIds, searchLyrics } from '../db/repository/lyricSearch';
 import { albumListRowToAlbumID3, listAlbumsByIds } from '../db/repository/albums';
 import { artistListRowToArtistID3 } from '../db/repository/artists';
 import { songListRowToChild } from '../db/repository/songs';
@@ -23,6 +24,9 @@ export interface SearchResults {
   albums: AlbumID3[];
   artists: ArtistID3[];
   songs: Child[];
+  /** Songs whose LYRICS matched, minus any already in `songs`. Local index only — absent
+   *  on the server and offline paths. */
+  lyricSongs?: Child[];
 }
 
 export async function performOnlineSearch(query: string): Promise<SearchResults> {
@@ -225,6 +229,26 @@ async function guardedServerSearch(
   }
 }
 
+/**
+ * Songs whose lyrics match the query, from the local lyrics index. Kept apart from the
+ * title/artist matches so a lyric hit can never outrank a title hit; `exclude` removes
+ * songs the normal results already show.
+ */
+async function searchLyricSongs(query: string, exclude: readonly Child[]): Promise<Child[]> {
+  const db = getDb();
+  if (!db) return [];
+  const ids = await searchLyrics(db, tokenize(query));
+  const shown = new Set(exclude.map((s) => s.id));
+  const rows = await listSongsByIds(db, ids.filter((id) => !shown.has(id)));
+  return rows.slice(0, SONG_RESULT_CAP).map(songListRowToChild);
+}
+
+/** `local` plus its lyric matches; unchanged (no `lyricSongs` key) when there are none. */
+async function withLyricSongs(query: string, local: SearchResults): Promise<SearchResults> {
+  const lyricSongs = await searchLyricSongs(query, local.songs);
+  return lyricSongs.length > 0 ? { ...local, lyricSongs } : local;
+}
+
 /** Merge server results into local — local first (it ranked by real relevance),
  *  the server contributing only ids not already present. Per-type dedup by id. */
 function mergeResults(local: SearchResults, server: SearchResults): SearchResults {
@@ -232,10 +256,15 @@ function mergeResults(local: SearchResults, server: SearchResults): SearchResult
     const seen = new Set(a.map((x) => x.id));
     return [...a, ...b.filter((x) => !seen.has(x.id))];
   };
+  const songs = merge(local.songs, server.songs);
+  // A song the server added to `songs` must not also stay listed as a lyric match.
+  const shown = new Set(songs.map((x) => x.id));
+  const lyricSongs = local.lyricSongs?.filter((x) => !shown.has(x.id));
   return {
     albums: merge(local.albums, server.albums),
     artists: merge(local.artists, server.artists),
-    songs: merge(local.songs, server.songs),
+    songs,
+    ...(lyricSongs?.length ? { lyricSongs } : {}),
   };
 }
 
@@ -286,7 +315,9 @@ export async function searchLibrary(
     return reachable ? performOnlineSearch(query) : EMPTY_RESULTS;
   }
 
-  const { results: local } = await searchFullLibraryScored(query, shouldAbort);
+  const { results: scored } = await searchFullLibraryScored(query, shouldAbort);
+  if (shouldAbort?.()) return EMPTY_RESULTS;
+  const local = await withLyricSongs(query, scored);
   if (shouldAbort?.()) return EMPTY_RESULTS;
 
   // Local is the complete answer — return instantly, no network wait.

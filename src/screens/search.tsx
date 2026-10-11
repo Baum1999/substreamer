@@ -130,6 +130,7 @@ export function SearchScreen() {
     let artists = results.artists;
     let albums = results.albums;
     let songs = results.songs;
+    let lyricSongs = results.lyricSongs ?? [];
 
     if (downloadedOnly) {
       // No set yet ⇒ no albums. Never fall through to the unfiltered list: showing music
@@ -137,6 +138,7 @@ export function SearchScreen() {
       albums =
         downloadedAlbumIds === null ? [] : albums.filter((a) => downloadedAlbumIds.has(a.id));
       songs = songs.filter((s) => getLocalTrackUri(s.id) !== null);
+      lyricSongs = lyricSongs.filter((s) => getLocalTrackUri(s.id) !== null);
       // Artists cannot be downloaded, so the filter drops them outright — the same
       // handling the library and favourites tabs give the Artists segment. Only the
       // ONLINE path reaches this; offline search already returns no artists.
@@ -147,9 +149,10 @@ export function SearchScreen() {
       artists = artists.filter((a) => starredArtistIds.has(a.id));
       albums = albums.filter((a) => starredAlbumIds.has(a.id));
       songs = songs.filter((s) => starredSongIds.has(s.id));
+      lyricSongs = lyricSongs.filter((s) => starredSongIds.has(s.id));
     }
 
-    return { artists, albums, songs };
+    return { artists, albums, songs, lyricSongs };
   }, [
     results,
     downloadedOnly,
@@ -163,14 +166,18 @@ export function SearchScreen() {
   const hasResults =
     filtered.artists.length > 0 ||
     filtered.albums.length > 0 ||
-    filtered.songs.length > 0;
+    filtered.songs.length > 0 ||
+    filtered.lyricSongs.length > 0;
 
   // "The query matched nothing" and "a chip removed every match" get different copy.
   // Search can tell them apart without an extra query because it holds the UNFILTERED
   // result set alongside the filtered one.
   const filteredAway =
     (downloadedOnly || favoritesOnly) &&
-    (results.artists.length > 0 || results.albums.length > 0 || results.songs.length > 0);
+    (results.artists.length > 0 ||
+      results.albums.length > 0 ||
+      results.songs.length > 0 ||
+      (results.lyricSongs?.length ?? 0) > 0);
 
   // "Nothing to show" is only meaningful once the downloaded set has answered — otherwise
   // entering the filter renders "No results found" over results that are about to appear.
@@ -194,6 +201,12 @@ export function SearchScreen() {
       result.push({
         titleKey: 'songs',
         data: filtered.songs.map((s) => ({ type: 'song' as const, data: s })),
+      });
+    }
+    if (filtered.lyricSongs.length > 0) {
+      result.push({
+        titleKey: 'matchedInLyrics',
+        data: filtered.lyricSongs.map((s) => ({ type: 'song' as const, data: s })),
       });
     }
     return result;

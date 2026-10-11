@@ -742,6 +742,11 @@ CREATE TABLE `lyric_lines` (
 	FOREIGN KEY (`song_id`) REFERENCES `lyrics`(`song_id`) ON UPDATE no action ON DELETE cascade
 );
 --> statement-breakpoint
+CREATE TABLE `lyric_search` (
+	`song_id` text PRIMARY KEY NOT NULL,
+	`norm_text` text NOT NULL
+);
+--> statement-breakpoint
 CREATE TABLE `lyrics` (
 	`song_id` text PRIMARY KEY NOT NULL,
 	`title` text,

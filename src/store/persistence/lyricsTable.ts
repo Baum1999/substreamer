@@ -8,6 +8,8 @@
  */
 import { getDb, type BatchCommand } from './db';
 
+import { lyricIndexCommand } from '../../db/repository/lyricSearch';
+
 import { type LyricsData } from '../../services/subsonicService';
 
 /** The scalars, as stored. `lang` is the only genuinely optional one. */
@@ -99,6 +101,10 @@ export async function saveLyrics(
       ],
     ],
     ['DELETE FROM lyric_lines WHERE song_id = ?;', [songId]],
+    lyricIndexCommand(
+      songId,
+      data.lines.map((l) => l.text),
+    ),
   ];
   data.lines.forEach((line, pos) => {
     commands.push([
@@ -113,12 +119,16 @@ export async function saveLyrics(
   }
 }
 
-/** Remove one song's lyrics. The lines cascade with the parent row. */
+/** Remove one song's lyrics. The lines cascade with the parent row; the search index row
+ *  has no parent, so it goes in the same atomic batch. */
 export async function deleteLyrics(songId: string): Promise<void> {
   const db = getDb();
   if (db === null) return;
   try {
-    await db.runAsync('DELETE FROM lyrics WHERE song_id = ?;', [songId]);
+    await db.runAtomicBatchAsync([
+      ['DELETE FROM lyrics WHERE song_id = ?;', [songId]],
+      ['DELETE FROM lyric_search WHERE song_id = ?;', [songId]],
+    ]);
   } catch {
     /* dropped */
   }
@@ -171,12 +181,15 @@ export async function listCachedLyrics(): Promise<CachedLyricsEntry[]> {
   }
 }
 
-/** Remove every row. The lines cascade with their parent. */
+/** Remove every row, search index included. The lines cascade with their parent. */
 export async function clearAllLyrics(): Promise<void> {
   const db = getDb();
   if (db === null) return;
   try {
-    await db.runAsync('DELETE FROM lyrics;');
+    await db.runAtomicBatchAsync([
+      ['DELETE FROM lyrics;', []],
+      ['DELETE FROM lyric_search;', []],
+    ]);
   } catch {
     /* dropped */
   }

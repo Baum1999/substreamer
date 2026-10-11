@@ -69,6 +69,7 @@ beforeEach(() => {
   __setDbForTests(realDb);
   // ON DELETE CASCADE takes `lyric_lines` with it.
   realDb.runSync('DELETE FROM lyrics;');
+  realDb.runSync('DELETE FROM lyric_search;');
   lyricsStore.setState({ entries: {}, loading: {}, errors: {} });
 });
 
@@ -247,6 +248,47 @@ describe('countLyricsBySynced', () => {
 });
 
 /* ------------------------------------------------------------------ */
+/*  Search index: written with the lyrics, dropped with them           */
+/* ------------------------------------------------------------------ */
+
+describe('lyric_search index rows', () => {
+  const indexText = (songId: string): string | undefined =>
+    realDb.getFirstSync<{ norm_text: string }>('SELECT norm_text FROM lyric_search WHERE song_id = ?;', [songId])
+      ?.norm_text;
+
+  it('saveLyrics writes the normalized text in the same batch', async () => {
+    await saveLyrics('song-1', classicLyrics);
+
+    expect(indexText('song-1')).toBe(' first third ');
+  });
+
+  it('a rewrite replaces the indexed text', async () => {
+    await saveLyrics('song-1', classicLyrics);
+    await saveLyrics('song-1', syncedLyrics(2));
+
+    expect(indexText('song-1')).toBe(' line 0 line 1 ');
+  });
+
+  it('deleteLyrics drops the row', async () => {
+    await saveLyrics('song-1', classicLyrics);
+    await saveLyrics('song-2', classicLyrics);
+
+    await deleteLyrics('song-1');
+
+    expect(indexText('song-1')).toBeUndefined();
+    expect(indexText('song-2')).toBe(' first third ');
+  });
+
+  it('clearAllLyrics drops every row', async () => {
+    await saveLyrics('song-1', classicLyrics);
+
+    await clearAllLyrics();
+
+    expect(countOf('lyric_search')).toBe(0);
+  });
+});
+
+/* ------------------------------------------------------------------ */
 /*  Deleting one song                                                  */
 /* ------------------------------------------------------------------ */
 
@@ -394,8 +436,8 @@ describe('write cost is proportional to the one song, not the cache', () => {
     const cold = await statementsForOneWrite(0);
     const warm = await statementsForOneWrite(100);
 
-    // parent upsert + the lines DELETE + one INSERT per line.
-    expect(cold).toBe(2 + LINES);
+    // parent upsert + the lines DELETE + the search-index upsert + one INSERT per line.
+    expect(cold).toBe(3 + LINES);
     expect(warm).toBe(cold);
   });
 

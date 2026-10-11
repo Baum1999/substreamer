@@ -20,6 +20,8 @@ import { getDb } from '../../store/persistence/db';
 import { ensureNormalizedSchema } from '../../db/createNormalizedTables';
 import { upsertAlbums } from '../../db/repository/albums';
 import { upsertPlaylists } from '../../db/repository/playlists';
+import { upsertSongs } from '../../db/repository/songs';
+import { lyricIndexCommand } from '../../db/repository/lyricSearch';
 import { hasLocalCorpus, searchAlbums, searchArtists, searchSongs } from '../../db/repository/search';
 import {
   performOnlineSearch,
@@ -130,7 +132,7 @@ beforeAll(() => ensureNormalizedSchema(db()));
 beforeEach(() => {
   jest.clearAllMocks();
   resetStores();
-  for (const t of ['albums', 'playlists', 'songs', 'artists']) db().runSync(`DELETE FROM ${t}`);
+  for (const t of ['albums', 'playlists', 'songs', 'artists', 'lyric_search']) db().runSync(`DELETE FROM ${t}`);
   // Auto-mocked candidate fns default to undefined; give them empty resolutions so
   // the ranking maps run. Individual tests override.
   mockSearchSongs.mockResolvedValue([]);
@@ -624,6 +626,51 @@ describe('searchLibrary — data-state routing', () => {
     const res = await searchLibrary('test song');
     expect(res.songs.map((s) => s.id)).toEqual(['s1']);
     expect(mockSearch3).not.toHaveBeenCalled();
+  });
+
+  describe('lyrics matches', () => {
+    const indexLyrics = (id: string, text: string) => db().runAtomicBatchAsync([lyricIndexCommand(id, [text])]);
+
+    beforeEach(() =>
+      upsertSongs(db(), [
+        { id: 'L1', title: 'Other Title', artist: 'B', isDir: false },
+        { id: 's1', title: 'Test Song', artist: 'A', isDir: false },
+      ]),
+    );
+
+    it('returns lyricSongs for words found only in lyrics', async () => {
+      await indexLyrics('L1', 'walking on moonlight shadow tonight');
+      const res = await searchLibrary('moonlight shadow');
+      expect(res.songs).toEqual([]);
+      expect(res.lyricSongs?.map((s) => s.id)).toEqual(['L1']);
+      expect(mockSearch3).not.toHaveBeenCalled();
+    });
+
+    it('leaves out songs the title/artist results already show', async () => {
+      mockSearchSongs.mockResolvedValue([localSong('s1')]);
+      await indexLyrics('s1', 'test song lyrics');
+      await indexLyrics('L1', 'this is a test song too');
+      const res = await searchLibrary('test song');
+      expect(res.songs.map((s) => s.id)).toEqual(['s1']);
+      expect(res.lyricSongs?.map((s) => s.id)).toEqual(['L1']);
+    });
+
+    it('has no lyricSongs key when nothing matched', async () => {
+      const res = await searchLibrary('nothing here');
+      expect(res).not.toHaveProperty('lyricSongs');
+    });
+
+    it('keeps lyric matches through a partial-sync server merge, minus songs the server adds', async () => {
+      syncStatusStore.setState({ librarySyncComplete: false, songSyncComplete: false });
+      await indexLyrics('L1', 'moonlight shadow forever');
+      await indexLyrics('s1', 'moonlight shadow again');
+      mockSearch3.mockResolvedValue({ albums: [], artists: [], songs: [{ id: 's1', title: 'Test Song' }] } as any);
+
+      const res = await searchLibrary('moonlight shadow');
+
+      expect(res.songs.map((s) => s.id)).toEqual(['s1']);
+      expect(res.lyricSongs?.map((s) => s.id)).toEqual(['L1']);
+    });
   });
 
   it('returns matching ARTISTS from the synced artist library (search3 parity)', async () => {

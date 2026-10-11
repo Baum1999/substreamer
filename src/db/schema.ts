@@ -685,6 +685,17 @@ export const lyricLines = sqliteTable(
   (t) => ({ pk: primaryKey({ columns: [t.songId, t.pos] }) }),
 );
 
+/**
+ * Lyrics search index: one row per song the indexer has asked the server about. `norm_text`
+ * is the normalized lyric body padded with a space on each side (so `LIKE '% word %'` is a
+ * whole-word match); '' is the "asked, the server has none" marker that stops the indexer
+ * re-fetching. FK to nothing, for the same reason as `lyrics`.
+ */
+export const lyricSearch = sqliteTable('lyric_search', {
+  songId: text('song_id').primaryKey(),
+  normText: text('norm_text').notNull(),
+});
+
 // ─────────────────────────────────────────────────────────────────────────────
 // Album children
 // ─────────────────────────────────────────────────────────────────────────────
