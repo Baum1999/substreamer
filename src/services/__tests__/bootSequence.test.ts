@@ -44,7 +44,10 @@ const mockRunReid = jest.fn(() => Promise.resolve());
 const recordReid = () => mockRunReid.mockImplementationOnce(() => { order.push('reid'); return Promise.resolve(); });
 jest.mock('../navidromeReid/reidMarker', () => ({ isReidRequired: () => mockReidRequired }));
 jest.mock('../navidromeReid/reidProbe', () => ({ probeServerVersion: () => mockProbe }));
-jest.mock('../navidromeReid/runNavidromeReid', () => ({ runNavidromeReidIfNeeded: () => mockRunReid() }));
+jest.mock('../navidromeReid/runNavidromeReid', () => ({
+  runNavidromeReidIfNeeded: () => mockRunReid(),
+  awaitReidDecision: (pass: Promise<void>) => pass,
+}));
 
 let mockKvValue: string | null = null;
 jest.mock('../../store/persistence', () => ({

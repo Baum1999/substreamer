@@ -26,7 +26,7 @@ import { kvStorageSync as kvStorage } from '../store/persistence';
 import { getPendingTasks, runMigrations } from './migrationService';
 import { isReidRequired } from './navidromeReid/reidMarker';
 import { probeServerVersion } from './navidromeReid/reidProbe';
-import { runNavidromeReidIfNeeded } from './navidromeReid/runNavidromeReid';
+import { awaitReidDecision, runNavidromeReidIfNeeded } from './navidromeReid/runNavidromeReid';
 
 let bootPromise: Promise<void> | null = null;
 let firstPaintPromise: Promise<void> | null = null;
@@ -68,13 +68,19 @@ function start(): void {
       // well under the splash cap, and `null` means there is nothing to wait for.
       const probe = probeServerVersion();
       if (probe) await probe;
-      runNavidromeReidIfNeeded();
+      // Checked BEFORE starting the pass: only wait on its decision when it will
+      // genuinely run. Awaiting unconditionally would hold first paint on every
+      // launch for the common case (not Navidrome, or already done) that resolves
+      // instantly anyway.
+      const willRun = isReidRequired();
+      const pass = runNavidromeReidIfNeeded();
+      if (willRun) await awaitReidDecision(pass);
       // SKIPPED when the re-key is about to run: hydrating now would read `cached_songs`
       // and `favorite_songs` while the pass rewrites their ids and land a mixture of
       // retired and canonical ids in memory. The pass rehydrates once the ids settled.
       // The four home carousels, ahead of everything else: they are what the
       // first frame behind the splash renders.
-      if (!isReidRequired()) await hydrateAlbumListsFromDb();
+      if (!willRun) await hydrateAlbumListsFromDb();
     } finally {
       // Always release the splash. A stage that throws unexpectedly must not
       // leave it hanging until its own timeout.
