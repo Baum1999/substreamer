@@ -3,7 +3,7 @@
  *
  * Wird beim App-Start über index.js (require) geladen und verbindet den
  * Service mit dem App-Lifecycle: Vordergrund = verbinden (falls aktiviert),
- * Hintergrund = trennen (Batterie).
+ * Hintergrund = trennen (Batterie), außer dieses Gerät ist Owner.
  */
 
 import { AppState, AppStateStatus, NativeEventSubscription } from 'react-native';
@@ -30,6 +30,10 @@ export function initLiveSyncBootstrap(): void {
         if (liveSyncStore.getState().enabled) connect();
       }, 1000);
     } else if (nextAppState === 'background') {
+      // Als Owner weiter verbunden bleiben: Die Wiedergabe läuft im nativen
+      // Playback-Service weiter, und ohne Heartbeats beendet das Relay die
+      // Session als stale - sie verschwände bei allen anderen Geräten.
+      if (liveSyncStore.getState().isOwner) return;
       disconnect();
     }
   });
