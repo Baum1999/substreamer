@@ -1,4 +1,5 @@
 import Ionicons from '@react-native-vector-icons/ionicons/static';
+import { useRouter } from 'expo-router';
 import { useEffect, useState } from 'react';
 import { Pressable, StyleSheet, Text, View } from 'react-native';
 import { useTranslation } from 'react-i18next';
@@ -19,12 +20,14 @@ const MINI_PLAYER_HEIGHT = 56;
 /**
  * Remote-Variante des Mini-Players: Spielt lokal nichts und ein anderes Gerät
  * die Gruppe, zeigt diese Komponente die aktive Session als Fernbedienung an
- * (Standard-Rolle jedes Nicht-Owner-Geräts, PROTOCOL.md v1.2). Tap öffnet das
+ * (Standard-Rolle jedes Nicht-Owner-Geräts, PROTOCOL.md v1.2). Tap öffnet den
+ * Haupt-Player, der die Remote-Session spiegelt; der Chip-Button das
  * Session-Sheet mit allen Aktionen (übernehmen, übergeben, Queue, Volume).
  */
 export function LiveSyncRemoteMini() {
   const { colors } = useTheme();
   const { t } = useTranslation();
+  const router = useRouter();
 
   const enabled = liveSyncStore((s) => s.enabled);
   const connected = liveSyncStore((s) => s.connected);
@@ -65,7 +68,7 @@ export function LiveSyncRemoteMini() {
       </View>
 
       <Pressable
-        onPress={() => liveSyncSessionSheetStore.getState().showSheet()}
+        onPress={() => router.push('/player')}
         style={({ pressed }) => [styles.touchable, pressed && styles.pressed]}
       >
         <CachedImage coverArtId={coverArtId} size={300} style={styles.cover} resizeMode="cover" />

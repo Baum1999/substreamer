@@ -24,6 +24,7 @@ jest.mock('../../BottomSheet', () => {
 jest.mock('../../../services/liveSyncService', () => ({
   createSession: jest.fn(),
   switchSession: jest.fn(),
+  requestTakeover: jest.fn(),
 }));
 
 import { act, fireEvent, render, screen } from '@testing-library/react-native';
@@ -300,5 +301,56 @@ describe('RoutePickerSheet: peer hardware routes (v2.2)', () => {
     } finally {
       rnqp.useCast = originalUseCast;
     }
+  });
+});
+
+describe('RoutePickerSheet: Live Sync takeover', () => {
+  const remoteGroup = {
+    sessionId: 'default',
+    activeDeviceId: 'mac',
+    epoch: 1,
+    trackId: 'track-1',
+    positionMs: 0,
+    positionServerTs: 0,
+    isPlaying: true,
+    volume: 1,
+    queue: ['track-1'],
+    queueIndex: 0,
+    devices: [{ deviceId: 'mac', deviceName: 'Mac - Feishin', lastSeen: 0 }],
+  } as LiveSyncGroupState;
+
+  beforeEach(() => {
+    liveSyncService.requestTakeover.mockClear();
+    act(() => useRoutePickerStore.getState().close());
+    liveSyncStore.setState({
+      enabled: true,
+      connected: true,
+      isOwner: false,
+      sessions: [],
+      group: remoteGroup,
+    });
+  });
+
+  afterEach(() => {
+    act(() => useRoutePickerStore.getState().close());
+    liveSyncStore.setState({ group: null, isOwner: false });
+  });
+
+  it('bietet das spielende Geraet an und uebernimmt die Session mit resume', async () => {
+    act(() => useRoutePickerStore.getState().open());
+    render(<RoutePickerSheet />);
+    expect(screen.getByText('Mac - Feishin')).toBeTruthy();
+    fireEvent.press(screen.getByText('Take over & play'));
+    expect(liveSyncService.requestTakeover).toHaveBeenCalledWith({ resume: true });
+    expect(useRoutePickerStore.getState().isOpen).toBe(false);
+    await flush();
+  });
+
+  it('bietet keinen Takeover an, wenn dieses Geraet selbst spielt', async () => {
+    liveSyncStore.setState({ isOwner: true });
+    act(() => useRoutePickerStore.getState().open());
+    render(<RoutePickerSheet />);
+    expect(screen.queryByText('Take over & play')).toBeNull();
+    await flush();
   });
 });

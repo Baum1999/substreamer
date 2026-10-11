@@ -31,6 +31,12 @@ describe('CastButton', () => {
     expect(screen.getByTestId('icon-cellphone')).toBeTruthy();
   });
 
+  it('shows the Live Sync owner device instead of the local route while mirroring a remote session', () => {
+    render(<CastButton remoteDeviceName="Mac - Feishin" />);
+    expect(screen.getByText('Mac - Feishin')).toBeTruthy();
+    expect(screen.queryByText(localRouteDisplayName())).toBeNull();
+  });
+
   it('opens the route picker when tapped', () => {
     render(<CastButton />);
     expect(useRoutePickerStore.getState().isOpen).toBe(false);

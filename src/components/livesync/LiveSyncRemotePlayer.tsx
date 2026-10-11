@@ -189,7 +189,7 @@ export const LiveSyncRemotePlayer = memo(function LiveSyncRemotePlayer() {
         </Pressable>
       </View>
 
-      <CastButton />
+      <CastButton remoteDeviceName={ownerDevice?.deviceName} />
     </View>
   );
 });

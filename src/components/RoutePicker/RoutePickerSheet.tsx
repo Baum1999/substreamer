@@ -5,7 +5,7 @@ import { Linking, Platform, Pressable, StyleSheet, Text, View } from 'react-nati
 import { Cast, useAudioRoute } from 'react-native-queue-player';
 import { useTranslation } from 'react-i18next';
 
-import { createSession, switchSession } from '../../services/liveSyncService';
+import { createSession, requestTakeover, switchSession } from '../../services/liveSyncService';
 import { deviceIdentityStore } from '../../store/deviceIdentityStore';
 import { DEFAULT_SESSION_ID, liveSyncStore } from '../../store/liveSyncStore';
 import { audioRouteToHardwareRoute, hardwareRouteKey } from '../../utils/hardwareRoutes';
@@ -153,6 +153,7 @@ function RoutePickerContent({ theme: t, onClose }: { theme: RoutePickerTheme; on
         <Text style={[styles.headerKicker, { color: t.textSubtle }]}>{SHEET_TITLE}</Text>
       </View>
       <View>
+        <LiveSyncTakeoverRow theme={t} onClose={onClose} />
         {renderedRoutes.map((r, idx) => {
           const viaNames = viaNamesFor(r);
           const localOverride = localSubtitleOverride(r, systemRouteActive);
@@ -230,6 +231,61 @@ function RoutePickerContent({ theme: t, onClose }: { theme: RoutePickerTheme; on
         </View>
       )}
       <LiveSyncSessionsSection theme={t} onClose={onClose} />
+    </View>
+  );
+}
+
+/**
+ * Live Sync: Spielt ein anderes Gerät die abonnierte Session, ist es das
+ * eigentliche Ausgabeziel - es steht deshalb oben in "Listening on", mit
+ * Takeover, der die Session an Position übernimmt (PROTOCOL.md v1.1, resume).
+ */
+function LiveSyncTakeoverRow({
+  theme,
+  onClose,
+}: {
+  theme: RoutePickerTheme;
+  onClose: () => void;
+}) {
+  const { t } = useTranslation();
+
+  const enabled = liveSyncStore((s) => s.enabled);
+  const connected = liveSyncStore((s) => s.connected);
+  const isOwner = liveSyncStore((s) => s.isOwner);
+  const group = liveSyncStore((s) => s.group);
+
+  const handleTakeover = useCallback(() => {
+    requestTakeover({ resume: true });
+    onClose();
+  }, [onClose]);
+
+  if (!enabled || !connected || isOwner || !group?.activeDeviceId) return null;
+
+  const owner = group.devices.find((d) => d.deviceId === group.activeDeviceId);
+
+  return (
+    <View style={[styles.row, { borderBottomColor: theme.border }]}>
+      <View style={[styles.iconBox, { backgroundColor: theme.surface }]}>
+        <MaterialCommunityIcons name="devices" size={22} color={theme.accent} />
+      </View>
+      <View style={styles.labelStack}>
+        <Text style={{ color: theme.text, fontSize: 15, fontWeight: '600' }} numberOfLines={1}>
+          {owner?.deviceName ?? group.activeDeviceId}
+        </Text>
+        <Text style={{ color: theme.textSubtle, fontSize: 12 }} numberOfLines={1}>
+          {t('liveSyncOwnerBadge')}
+        </Text>
+      </View>
+      <Pressable
+        onPress={handleTakeover}
+        accessibilityRole="button"
+        hitSlop={8}
+        style={({ pressed }) => pressed && styles.pressed}
+      >
+        <Text style={{ color: theme.accent, fontSize: 13, fontWeight: '600' }}>
+          {t('liveSyncTakeOver')}
+        </Text>
+      </Pressable>
     </View>
   );
 }

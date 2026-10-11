@@ -11,6 +11,11 @@ import { useRoutePickerStore } from './useRoutePickerStore';
 export interface CastButtonProps {
   /** Optional theme override; falls back to the app theme. */
   theme?: Partial<RoutePickerTheme>;
+  /**
+   * Live Sync: name of the device that actually plays the mirrored remote
+   * session. Replaces the local route, which is not what the user hears.
+   */
+  remoteDeviceName?: string;
 }
 
 /**
@@ -18,7 +23,7 @@ export interface CastButtonProps {
  * route ("Listening on X"). Tap opens the RoutePickerSheet. Reads the active
  * cast session name (useCast) and the system audio route (useAudioRoute).
  */
-export function CastButton({ theme }: CastButtonProps) {
+export function CastButton({ theme, remoteDeviceName }: CastButtonProps) {
   const t = useRoutePickerTheme(theme);
   const snapshot = useCast();
   const audioRoute = useAudioRoute();
@@ -29,11 +34,14 @@ export function CastButton({ theme }: CastButtonProps) {
       ? snapshot.route.name
       : null;
   const isCasting = activeCastName != null;
-  const label = castButtonLabel(audioRoute, activeCastName);
-  const iconName = isCasting
-    ? iconForCastProtocol(snapshot.route.castProtocol)
-    : iconForAudioRoute(audioRoute);
-  const lineColor = isCasting ? t.accent : t.textSubtle;
+  const isRemote = remoteDeviceName != null;
+  const label = remoteDeviceName ?? castButtonLabel(audioRoute, activeCastName);
+  const iconName = isRemote
+    ? 'devices'
+    : isCasting
+      ? iconForCastProtocol(snapshot.route.castProtocol)
+      : iconForAudioRoute(audioRoute);
+  const lineColor = isCasting || isRemote ? t.accent : t.textSubtle;
 
   return (
     <Pressable

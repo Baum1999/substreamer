@@ -94,8 +94,12 @@ jest.mock('../PlayerProgressBar', () => {
 });
 
 jest.mock('../RoutePicker', () => {
-  const { View } = require('react-native');
-  return { CastButton: () => <View testID="cast-button" /> };
+  const { Text } = require('react-native');
+  return {
+    CastButton: (props: { remoteDeviceName?: string }) => (
+      <Text testID="cast-button">{`cast:${props.remoteDeviceName ?? 'local'}`}</Text>
+    ),
+  };
 });
 
 // Muss nach den Mocks importiert werden
@@ -146,6 +150,11 @@ describe('LiveSyncRemotePlayer', () => {
     expect(getByText('Playing on Wohnzimmer')).toBeTruthy();
     // Session-Zugang über den CastButton (öffnet das Route-Picker-Sheet).
     expect(getByTestId('cast-button')).toBeTruthy();
+  });
+
+  it('labels the route with the owning device instead of this phone', () => {
+    const { getByTestId } = render(<LiveSyncRemotePlayer />);
+    expect(getByTestId('cast-button').props.children).toBe('cast:Wohnzimmer');
   });
 
   it('renders nothing without an active remote session', () => {
