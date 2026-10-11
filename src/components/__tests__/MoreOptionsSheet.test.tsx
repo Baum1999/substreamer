@@ -1,7 +1,7 @@
 jest.mock('../../store/persistence/kvStorage', () => require('../../store/persistence/__mocks__/kvStorage'));
 
 import React from 'react';
-import { render } from '@testing-library/react-native';
+import { fireEvent, render } from '@testing-library/react-native';
 
 /* ------------------------------------------------------------------ */
 /*  Mutable mock state (read through closures by the mocks below)      */
@@ -163,9 +163,12 @@ jest.mock('../../store/persistence/db', () => ({ getDb: () => null }));
 jest.mock('../../db/repository/details', () => ({ getArtistBioRow: jest.fn() }));
 jest.mock('../../db/repository/playlists', () => ({ deletePlaylist: jest.fn() }));
 jest.mock('../../db/detailNotifier', () => ({ bumpDetailChanged: jest.fn() }));
+jest.mock('../../services/addToPlaylistService', () => ({ addTargetToPlaylist: jest.fn() }));
 
 import { MoreOptionsSheet } from '../MoreOptionsSheet';
 import { moreOptionsStore, type MoreOptionsSource } from '../../store/moreOptionsStore';
+import { playlistActivityStore, RECENT_ADD_WINDOW_MS } from '../../store/playlistActivityStore';
+import { addTargetToPlaylist } from '../../services/addToPlaylistService';
 import type { Child } from '../../services/subsonicService';
 
 /* ------------------------------------------------------------------ */
@@ -198,6 +201,8 @@ beforeEach(() => {
   mockOfflineMode = false;
   mockDownloadStatus = 'none';
   moreOptionsStore.setState({ visible: false, entity: null, source: 'default' });
+  playlistActivityStore.setState({ lastUsedAt: {}, lastAdded: null });
+  (addTargetToPlaylist as jest.Mock).mockClear();
 });
 
 /* ------------------------------------------------------------------ */
@@ -302,5 +307,41 @@ describe('MoreOptionsSheet — isPlayerSource must not treat every non-default s
     showSong('player-phone-portrait');
     const { queryByText } = render(<MoreOptionsSheet />);
     expect(queryByText('Remove Download')).toBeTruthy();
+  });
+});
+
+describe('MoreOptionsSheet — quick add to the playlist most recently added to', () => {
+  it('is absent when nothing was added to a playlist', () => {
+    showSong();
+    const { queryByText } = render(<MoreOptionsSheet />);
+    expect(queryByText(/^Add to “/)).toBeNull();
+  });
+
+  it('offers the recent playlist by name and adds the song to it', () => {
+    playlistActivityStore.getState().markAdded('p1', 'Road Trip');
+    showSong();
+    const { getByText } = render(<MoreOptionsSheet />);
+    fireEvent.press(getByText('Add to “Road Trip”'));
+    expect(addTargetToPlaylist).toHaveBeenCalledWith(
+      { type: 'song', item: song },
+      expect.objectContaining({ id: 'p1', name: 'Road Trip' }),
+    );
+  });
+
+  it('expires once the recent-add window has passed', () => {
+    playlistActivityStore.setState({
+      lastAdded: { id: 'p1', name: 'Road Trip', at: Date.now() - RECENT_ADD_WINDOW_MS - 1 },
+    });
+    showSong();
+    const { queryByText } = render(<MoreOptionsSheet />);
+    expect(queryByText('Add to “Road Trip”')).toBeNull();
+  });
+
+  it('is hidden offline, like Add to Playlist', () => {
+    mockOfflineMode = true;
+    playlistActivityStore.getState().markAdded('p1', 'Road Trip');
+    showSong();
+    const { queryByText } = render(<MoreOptionsSheet />);
+    expect(queryByText('Add to “Road Trip”')).toBeNull();
   });
 });

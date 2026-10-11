@@ -30,6 +30,9 @@ import { ensureNormalizedSchema } from '../../db/createNormalizedTables';
 import { getDb } from '../../store/persistence/db';
 import { upsertCachedItem } from '../../store/persistence/musicCacheTables';
 import { musicCacheStore } from '../../store/musicCacheStore';
+import { playlistActivityStore } from '../../store/playlistActivityStore';
+import { upsertPlaylists } from '../../db/repository/playlists';
+import type { Playlist } from '../../services/subsonicService';
 import { offlineModeStore } from '../../store/offlineModeStore';
 import { syncStatusStore } from '../../store/syncStatusStore';
 import { PlaylistListScreen } from '../playlist-list';
@@ -70,6 +73,7 @@ beforeEach(() => {
   for (const t of ['cached_playlists', 'cached_items']) db().runSync(`DELETE FROM ${t}`);
   musicCacheStore.setState({ cachedItems: {}, revision: 0 });
   offlineModeStore.setState({ offlineMode: false });
+  playlistActivityStore.setState({ lastUsedAt: {}, lastAdded: null });
 });
 
 describe('PlaylistListScreen — downloaded filter never flashes the empty state', () => {
@@ -144,7 +148,7 @@ describe('PlaylistListScreen — empty-state copy', () => {
 
   it('leaves the empty message to the list view when NO filter is on', async () => {
     // The regression guard: unfiltered, `PlaylistListView`'s own "No playlists" copy
-    // stands. A past fetch is what lets the keyset list call an empty table definitive.
+    // stands. A past fetch is what lets the library list call an empty table definitive.
     syncStatusStore.setState({ playlistLibraryLastFetchedAt: 1, playlistLibraryLoading: false });
     render(<PlaylistListScreen />);
     await waitFor(() => expect(latest().loading).toBe(false));
@@ -195,9 +199,9 @@ describe('PlaylistListScreen — downloaded filter tracks musicCacheStore.revisi
   });
 });
 
-/** The Downloaded filter is the same A–Z the keyset browse pages through, ordered in SQL
- *  on the `sort_title` the download writer stored. */
-describe('PlaylistListScreen — the downloaded filter is name-ordered', () => {
+/** Without any play or server change, the Downloaded filter falls back to the A–Z order
+ *  SQL hands over on the `sort_title` the download writer stored. */
+describe('PlaylistListScreen — the downloaded filter is name-ordered among ties', () => {
   const seedNamed = (itemId: string, name: string): Promise<void> =>
     upsertCachedItem({
       itemId,
@@ -219,5 +223,42 @@ describe('PlaylistListScreen — the downloaded filter is name-ordered', () => {
     await waitFor(() => expect(latest().items).toHaveLength(3));
     // `"Alpha"` → a…, `The Bravo Mix` → bravo…, `Zulu Mix` → zulu…
     expect(latest().items.map((p) => p.id)).toEqual(['z-alpha', 'a-bravo', 'm-zulu']);
+  });
+
+  it('puts the most recently played playlist first', async () => {
+    await seedNamed('m-zulu', 'Zulu Mix');
+    await seedNamed('z-alpha', '"Alpha" Mix');
+    render(<PlaylistListScreen downloadedOnly />);
+    await waitFor(() => expect(latest().items.map((p) => p.id)).toEqual(['z-alpha', 'm-zulu']));
+
+    // Re-sorts live, without a re-read, when playback marks a playlist.
+    act(() => playlistActivityStore.getState().markUsed('m-zulu'));
+    expect(latest().items.map((p) => p.id)).toEqual(['m-zulu', 'z-alpha']);
+  });
+});
+
+describe('PlaylistListScreen — the library list is ordered by recent activity', () => {
+  const pl = (id: string, name: string, changed?: number): Playlist =>
+    ({ id, name, songCount: 1, duration: 1, changed: changed ? new Date(changed) : undefined }) as Playlist;
+
+  beforeEach(() => {
+    db().runSync('DELETE FROM playlists');
+    syncStatusStore.setState({ playlistLibraryLastFetchedAt: 1, playlistLibraryLoading: false });
+  });
+
+  it('orders by server `changed`, then local plays override older changes', async () => {
+    await upsertPlaylists(db(), [
+      pl('p-old', 'Old', 1_000),
+      pl('p-new', 'New', 3_000),
+      pl('p-mid', 'Mid', 2_000),
+      pl('p-none', 'Aaa'),
+    ]);
+    render(<PlaylistListScreen />);
+    await waitFor(() =>
+      expect(latest().items.map((p) => p.id)).toEqual(['p-new', 'p-mid', 'p-old', 'p-none']),
+    );
+
+    act(() => playlistActivityStore.setState({ lastUsedAt: { 'p-none': 5_000 } }));
+    expect(latest().items.map((p) => p.id)).toEqual(['p-none', 'p-new', 'p-mid', 'p-old']);
   });
 });

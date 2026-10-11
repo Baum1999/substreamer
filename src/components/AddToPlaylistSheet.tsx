@@ -24,22 +24,21 @@ import { CachedImage } from './CachedImage';
 import { resolveSongCoverArt } from '../hooks/useSongCoverArt';
 import { useTheme } from '../hooks/useTheme';
 import { coverArtForAlbum } from '../utils/coverArtId';
-import { syncCachedItemTracks } from '../services/musicCacheService';
-import {
-  addToPlaylist,
-  createNewPlaylist,
-  getAlbum,
-} from '../services/subsonicService';
+import { addTargetToPlaylist, resolveSongIds } from '../services/addToPlaylistService';
+import { createNewPlaylist } from '../services/subsonicService';
 import {
   addToPlaylistStore,
   type AddToPlaylistTarget,
 } from '../store/addToPlaylistStore';
-import { musicCacheStore } from '../store/musicCacheStore';
-import { fetchPlaylistDetail } from '../services/detailFetchService';
 import { refreshPlaylistLibrary } from '../services/normalizedLibrarySync';
 import { getDb } from '../store/persistence/db';
-import { listAllPlaylists, playlistBrowseRowToPlaylist } from '../db/repository/playlists';
-import { processingOverlayStore, runWithOverlay } from '../store/processingOverlayStore';
+import {
+  listAllPlaylists,
+  playlistBrowseRowToPlaylist,
+  type PlaylistBrowseRow,
+} from '../db/repository/playlists';
+import { playlistActivityStore, sortPlaylistsByRecent } from '../store/playlistActivityStore';
+import { processingOverlayStore } from '../store/processingOverlayStore';
 
 import type { Playlist } from '../services/subsonicService';
 
@@ -47,20 +46,11 @@ const CONTENT_DELAY_MS = 750;
 const CONTENT_ANIMATE_DURATION = 1000;
 const SPINNER_HEIGHT = 48;
 
-/**
- * Resolve the song IDs to add from a target.
- * For songs this is immediate; for albums we fetch the full track list.
- */
-async function resolveSongIds(target: AddToPlaylistTarget): Promise<string[] | null> {
-  if (target.type === 'song') return [target.item.id];
-  if (target.type === 'queue') {
-    if (target.songs.length === 0) return null;
-    return target.songs.map((s) => s.id);
-  }
-  const full = await getAlbum(target.item.id);
-  if (!full?.song?.length) return null;
-  return full.song.map((s) => s.id);
-}
+/** Most recently played or changed playlist first. */
+const toPickable = (rows: PlaylistBrowseRow[]): Playlist[] =>
+  sortPlaylistsByRecent(rows, playlistActivityStore.getState().lastUsedAt).map(
+    playlistBrowseRowToPlaylist,
+  );
 
 function getTargetCoverArt(target: AddToPlaylistTarget): string | undefined {
   // `coverArt`-value based cover art (see src/utils/coverArtId.ts).
@@ -119,7 +109,7 @@ export function AddToPlaylistSheet() {
       // Seed with the cached playlists first so the reveal animation measures real
       // content, THEN measure, THEN refresh from the server (dual-writes normalized).
       if (db) {
-        const cached = (await listAllPlaylists(db)).map(playlistBrowseRowToPlaylist);
+        const cached = toPickable(await listAllPlaylists(db));
         if (!alive) return;
         if (cached.length) setPlaylists(cached);
       }
@@ -129,7 +119,7 @@ export function AddToPlaylistSheet() {
       try {
         await refreshPlaylistLibrary();
         if (db && alive) {
-          setPlaylists((await listAllPlaylists(db)).map(playlistBrowseRowToPlaylist));
+          setPlaylists(toPickable(await listAllPlaylists(db)));
         }
       } catch {
         if (alive) setPlaylistsFetchError(true);
@@ -193,26 +183,7 @@ export function AddToPlaylistSheet() {
       setBusy(true);
       setError(null);
       handleClose();
-      await runWithOverlay(
-        async () => {
-          const songIds = await resolveSongIds(target);
-          if (!songIds) throw new Error('Could not resolve songs');
-
-          const success = await addToPlaylist(playlist.id, songIds);
-          if (!success) throw new Error('API returned false');
-
-          // Only downloaded playlists need a re-fetch here — to re-sync the on-disk
-          // tracks with the added songs. Non-downloaded playlists re-fetch lazily when
-          // their detail screen next opens (local-first).
-          if (playlist.id in musicCacheStore.getState().cachedItems) {
-            const updated = await fetchPlaylistDetail(playlist.id, { force: true });
-            if (updated) syncCachedItemTracks(playlist.id, updated.entry ?? []);
-          }
-
-          void refreshPlaylistLibrary();
-        },
-        { loading: t('adding'), success: t('addedToPlaylist'), error: t('failedToAddToPlaylist') },
-      );
+      await addTargetToPlaylist(target, playlist);
     },
     [target, busy, handleClose],
   );

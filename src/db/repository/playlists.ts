@@ -209,17 +209,18 @@ export const listPlaylistIds = (db: InternalDb): Promise<string[]> =>
 /** The columns the whole-table browse read projects. Deliberately NOT
  *  `PlaylistListRow`: `listAllPlaylists` has no LIMIT and runs on the headless boot
  *  path and in the add-to-playlist sheet, neither of which reads anything past the
- *  name, artwork and track count. Its own type so a browse row can never be mistaken
+ *  name, artwork, track count and `changed` (the sheet's recency order). Its own type so a browse row can never be mistaken
  *  for a full playlist. */
 export interface PlaylistBrowseRow {
   id: string;
   name: string | null;
   cover_art: string | null;
   song_count: number | null;
+  changed: number | null;
 }
 
 const PLAYLIST_BROWSE_COLS = colsOf<keyof PlaylistBrowseRow>([
-  'id', 'name', 'cover_art', 'song_count',
+  'id', 'name', 'cover_art', 'song_count', 'changed',
 ]);
 
 /** Adapt a browse row for the CarPlay/add-to-playlist consumers. Intentionally
@@ -237,6 +238,13 @@ export const playlistBrowseRowToPlaylist = (r: PlaylistBrowseRow): Playlist => (
 export const listAllPlaylists = (db: InternalDb): Promise<PlaylistBrowseRow[]> =>
   db.getAllAsync<PlaylistBrowseRow>(
     `SELECT ${PLAYLIST_BROWSE_COLS} FROM playlists ORDER BY sort_title, "id"`,
+  );
+
+/** Every playlist as a full list row, sort-title order — the playlist browse, which
+ *  re-sorts by recent activity in JS since the local play times are not in SQL. */
+export const listAllPlaylistRows = (db: InternalDb): Promise<PlaylistListRow[]> =>
+  db.getAllAsync<PlaylistListRow>(
+    `SELECT ${PLAYLIST_LIST_COLS} FROM playlists ORDER BY sort_title, "id"`,
   );
 
 /** Full rows for a set of playlist ids (unordered) — the downloaded set for offline

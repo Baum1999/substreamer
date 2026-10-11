@@ -43,6 +43,7 @@ import { musicCacheStore } from './musicCacheStore';
 import { offlineModeStore } from './offlineModeStore';
 import { pendingScrobbleStore } from './pendingScrobbleStore';
 import { playbackSettingsStore } from './playbackSettingsStore';
+import { playlistActivityStore } from './playlistActivityStore';
 import { ratingStore } from './ratingStore';
 import { recentSearchStore } from './recentSearchStore';
 import { scanStatusStore } from './scanStatusStore';
@@ -96,6 +97,7 @@ const allStores = [
   offlineModeStore,
   pendingScrobbleStore,
   playbackSettingsStore,
+  playlistActivityStore,
   ratingStore,
   recentSearchStore,
   scanStatusStore,

@@ -23,6 +23,7 @@ import {
 import { backgroundPlaybackPromptStore } from '../store/backgroundPlaybackPromptStore';
 import { playbackToastStore } from '../store/playbackToastStore';
 import { playerStore } from '../store/playerStore';
+import { playlistActivityStore } from '../store/playlistActivityStore';
 import { appStateStore } from '../store/appStateStore';
 import { equalizerSettingsStore, EQ_CUSTOM_PRESET_LABEL } from '../store/equalizerSettingsStore';
 import { sleepTimerStore } from '../store/sleepTimerStore';
@@ -575,6 +576,7 @@ export async function playTrack(
     trackPlaylistMap.clear();
     if (sourcePlaylistId) {
       for (const child of filteredQueue) trackPlaylistMap.set(child.id, sourcePlaylistId);
+      playlistActivityStore.getState().markUsed(sourcePlaylistId);
     }
     playerStore.getState().setQueue(filteredQueue);
 

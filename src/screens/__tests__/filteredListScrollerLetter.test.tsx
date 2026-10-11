@@ -21,7 +21,6 @@ const captureView = () => (p: Capture) => {
 };
 jest.mock('../../components/AlbumListView', () => ({ AlbumListView: captureView() }));
 jest.mock('../../components/ArtistListView', () => ({ ArtistListView: captureView() }));
-jest.mock('../../components/PlaylistListView', () => ({ PlaylistListView: captureView() }));
 jest.mock('../../components/SongListView', () => ({ SongListView: captureView() }));
 
 import React from 'react';
@@ -50,7 +49,6 @@ import { musicCacheStore } from '../../store/musicCacheStore';
 import { letterOfSortKey } from '../../utils/sortHelpers';
 import { AlbumLibraryListScreen } from '../album-library-list';
 import { ArtistListScreen } from '../artist-list';
-import { PlaylistListScreen } from '../playlist-list';
 import { SongLibraryListScreen } from '../song-library-list';
 
 const db = () => getDb()!;
@@ -70,17 +68,6 @@ const seedDownloadedAlbum = (id: string, a: Partial<AlbumID3>): Promise<void> =>
     lastSyncAt: 0,
     downloadedAt: 0,
     albumMeta: { name: a.name ?? `Album ${id}`, artist: a.artist, displayArtist: a.displayArtist },
-  });
-
-const seedDownloadedPlaylist = (id: string, name: string): Promise<void> =>
-  upsertCachedItem({
-    itemId: id,
-    type: 'playlist',
-    name,
-    expectedSongCount: 0,
-    lastSyncAt: 0,
-    downloadedAt: 0,
-    playlistMeta: { name },
   });
 
 const seedDownloadedSong = (id: string, c: Partial<Child>): void => {
@@ -147,11 +134,6 @@ const seeds: Record<string, () => Promise<void>> = {
       { id: 'rem-i', name: 'Ivy', albumCount: 1, starred: new Date(5) } as ArtistID3,
     ]);
   },
-  'playlists — downloaded': async () => {
-    await seedDownloadedPlaylist('dl-g', 'Ghosts');
-    await seedDownloadedPlaylist('dl-h', '"Heroes"');
-    await seedDownloadedPlaylist('dl-i', 'Ivy');
-  },
   'songs — downloaded': async () => {
     seedDownloadedSong('dl-g', { title: 'Ghosts' });
     seedDownloadedSong('dl-h', { title: '"Heroes"' });
@@ -212,15 +194,6 @@ const branches: Branch[] = [
       ['fav-g', 'G'],
       ['fav-h', 'H'],
       ['rem-i', 'I'],
-    ],
-  },
-  {
-    name: 'playlists — downloaded',
-    screen: <PlaylistListScreen downloadedOnly />,
-    expected: [
-      ['dl-g', 'G'],
-      ['dl-h', 'H'],
-      ['dl-i', 'I'],
     ],
   },
   {

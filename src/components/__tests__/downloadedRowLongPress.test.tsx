@@ -189,6 +189,7 @@ jest.mock('../../store/processingOverlayStore', () => ({ runWithOverlay: jest.fn
 jest.mock('../../db/repository/details', () => ({ getArtistBioRow: jest.fn() }));
 jest.mock('../../db/repository/playlists', () => ({ deletePlaylist: jest.fn() }));
 jest.mock('../../db/detailNotifier', () => ({ bumpDetailChanged: jest.fn() }));
+jest.mock('../../services/addToPlaylistService', () => ({ addTargetToPlaylist: jest.fn() }));
 
 import type { Child } from 'subsonic-api';
 

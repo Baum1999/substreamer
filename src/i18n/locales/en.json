@@ -715,6 +715,7 @@
   "saveTopSongsPlaylist": "Save Top Songs Playlist",
   "playSimilarArtists": "Play Similar Artists",
   "addToPlaylist": "Add to Playlist",
+  "addToNamedPlaylist": "Add to “{{name}}”",
   "playMoreLikeThis": "Play More Like This",
   "playMoreByThisArtist": "Play More by This Artist",
   "playNext": "Play Next",

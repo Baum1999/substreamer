@@ -63,6 +63,8 @@ import {
 } from '../store/moreOptionsStore';
 import { offlineModeStore } from '../store/offlineModeStore';
 import { playerStore } from '../store/playerStore';
+import { playlistActivityStore, recentPlaylistAdd } from '../store/playlistActivityStore';
+import { addTargetToPlaylist } from '../services/addToPlaylistService';
 import { syncStatusStore } from '../store/syncStatusStore';
 import { getDb } from '../store/persistence/db';
 import { getArtistBioRow } from '../db/repository/details';
@@ -340,6 +342,19 @@ export function MoreOptionsSheet() {
       addToPlaylistStore.getState().showAlbum(entity.item as AlbumID3);
     }
   }, [entity]);
+
+  const lastAdded = playlistActivityStore((s) => s.lastAdded);
+  const recentAdd = recentPlaylistAdd(lastAdded);
+
+  const handleQuickAddToPlaylist = useCallback(() => {
+    if (!entity || !recentAdd) return;
+    handleClose();
+    if (entity.type === 'song') {
+      void addTargetToPlaylist({ type: 'song', item: entity.item as Child }, recentAdd);
+    } else if (entity.type === 'album') {
+      void addTargetToPlaylist({ type: 'album', item: entity.item as AlbumID3 }, recentAdd);
+    }
+  }, [entity, recentAdd, handleClose]);
 
   const handleSaveTopSongsPlaylist = useCallback(() => {
     if (!entity || entity.type !== 'artist') return;
@@ -812,6 +827,15 @@ export function MoreOptionsSheet() {
                   icon={<MaterialCommunityIcons name="playlist-plus" size={22} color={colors.textPrimary} style={styles.optionIcon} />}
                   label={t('addToPlaylist')}
                   onPress={handleAddToPlaylist}
+                />
+              )}
+
+              {/* Add to the playlist most recently added to */}
+              {showAddToPlaylist && recentAdd && (
+                <MoreOptionsRow
+                  icon={<MaterialCommunityIcons name="playlist-check" size={22} color={colors.textPrimary} style={styles.optionIcon} />}
+                  label={t('addToNamedPlaylist', { name: recentAdd.name })}
+                  onPress={handleQuickAddToPlaylist}
                 />
               )}
 

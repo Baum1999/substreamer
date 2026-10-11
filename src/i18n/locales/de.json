@@ -623,6 +623,7 @@
   "saveTopSongsPlaylist": "Top-Titel-Playlist speichern",
   "playSimilarArtists": "Ähnliche Interpreten abspielen",
   "addToPlaylist": "Zur Playlist hinzufügen",
+  "addToNamedPlaylist": "Zu „{{name}}“ hinzufügen",
   "playMoreLikeThis": "Ähnliche Musik abspielen",
   "playMoreByThisArtist": "Mehr von diesem Interpreten abspielen",
   "playNext": "Play Next",

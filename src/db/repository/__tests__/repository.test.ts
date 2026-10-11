@@ -798,7 +798,9 @@ describe('projection totality (the widened reads select every column)', () => {
     const [albumRow] = await listAllAlbums(db());
     expect(Object.keys(albumRow).sort()).toEqual(['cover_art', 'display_artist', 'id', 'name']);
     const [playlistRow] = await listAllPlaylists(db());
-    expect(Object.keys(playlistRow).sort()).toEqual(['cover_art', 'id', 'name', 'song_count']);
+    expect(Object.keys(playlistRow).sort()).toEqual([
+      'changed', 'cover_art', 'id', 'name', 'song_count',
+    ]);
   });
 });
 
