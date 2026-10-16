@@ -1191,6 +1191,7 @@
   "liveSyncVolume": "Volume",
   "liveSyncQueue": "Queue",
   "liveSyncHandoff": "Play here",
+  "liveSyncPlayOnThisDevice": "Play on this device",
   "liveSyncOwnerBadge": "Playing",
   "liveSyncSessionsTitle": "Play sessions",
   "liveSyncSharedSession": "Shared session",

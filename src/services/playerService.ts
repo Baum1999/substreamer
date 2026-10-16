@@ -38,7 +38,10 @@ import {
   flushQueueToServer,
   onTrackChangedForQueueSync,
 } from './playQueueSyncService';
-import { registerPlayerControls } from './liveSyncService';
+import {
+  maybePlayRemotelyOnOwner,
+  registerPlayerControls,
+} from './liveSyncService';
 import { registerPlayerPlayStatListener } from './playStatsService';
 import { syncProxyUpstreams } from './sslTrustService';
 import { getLocalTrackUri, waitForTrackMapsReady } from './musicCacheService';
@@ -546,6 +549,12 @@ async function awaitHydration(): Promise<void> {
  * Start playing a track from a given queue. Atomic: builds the playable queue,
  * loads it positioned at the tapped index, then plays.
  *
+ * Live-Sync-Abzweig: Wenn ein anderes Gerät die abonnierte Session besitzt,
+ * geht der Tap als play_tracks-Fernstart dorthin („Handy als Fernbedienung",
+ * PROTOCOL.md v2.5) — lokal spielt dann nichts. `opts.localOnly` erzwingt
+ * lokales Spielen (Langpress-Menü „Auf diesem Gerät abspielen"); das lokale
+ * Play übernimmt dann wie bisher implizit die Session.
+ *
  * @param sourcePlaylistId  When playback originates from a playlist, pass its
  *   ID so per-track scrobble exclusions work correctly.
  */
@@ -553,7 +562,11 @@ export async function playTrack(
   track: Child,
   queue: Child[],
   sourcePlaylistId?: string | null,
+  opts?: { localOnly?: boolean },
 ): Promise<void> {
+  if (!opts?.localOnly && maybePlayRemotelyOnOwner(track, queue)) {
+    return;
+  }
   await awaitHydration();
   maybePromptFireBackgroundPlayback();
   pendingResumePosition = null;

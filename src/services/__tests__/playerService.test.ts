@@ -87,7 +87,12 @@ jest.mock('../../store/offlineModeStore', () => ({
 jest.mock('../subsonicService');
 // Live Sync v1.1: playerService registriert nur seine Steuerfunktionen hier —
 // der echte Service zieht expo-Native-Module, die in dieser Suite nicht laufen.
-jest.mock('../liveSyncService', () => ({ registerPlayerControls: jest.fn() }));
+// maybePlayRemotelyOnOwner (v2.5): default false = Tap spielt lokal, wie vor
+// dem Fernstart-Feature; einzelne Tests überschreiben den Return-Wert.
+jest.mock('../liveSyncService', () => ({
+  registerPlayerControls: jest.fn(),
+  maybePlayRemotelyOnOwner: jest.fn(() => false),
+}));
 
 const mockPersistQueue = jest.fn();
 const mockPersistCurrentIndex = jest.fn();
@@ -327,6 +332,35 @@ describe('playTrack', () => {
     const queue = [makeChild('t1')];
     await playTrack(queue[0], queue);
     expect(mockSetQueue).toHaveBeenCalledWith(queue);
+  });
+
+  it('remotes the tap to the session owner instead of playing locally (Live Sync v2.5)', async () => {
+    const { maybePlayRemotelyOnOwner } = require('../liveSyncService');
+    maybePlayRemotelyOnOwner.mockReturnValueOnce(true);
+    const queue = [makeChild('t1'), makeChild('t2')];
+
+    await playTrack(queue[1], queue);
+
+    expect(maybePlayRemotelyOnOwner).toHaveBeenCalledWith(queue[1], queue);
+    // lokal passiert nichts: keine Queue, kein Play
+    expect(mockTP.setQueue).not.toHaveBeenCalled();
+    expect(mockTP.play).not.toHaveBeenCalled();
+  });
+
+  it('localOnly bypasses the remote redirect and plays here (Langpress-Ausweg)', async () => {
+    const { maybePlayRemotelyOnOwner } = require('../liveSyncService');
+    maybePlayRemotelyOnOwner.mockReturnValue(true); // dauerhaft: ein Tap wäre remote
+    const queue = [makeChild('t1'), makeChild('t2')];
+
+    try {
+      await playTrack(queue[1], queue, null, { localOnly: true });
+
+      expect(mockTP.setQueue).toHaveBeenCalledTimes(1);
+      expect(mockTP.play).toHaveBeenCalled();
+    } finally {
+      // Zurücksetzen, sonst remoted JEDE spätere playTrack-Session in dieser Suite.
+      maybePlayRemotelyOnOwner.mockReturnValue(false);
+    }
   });
 });
 

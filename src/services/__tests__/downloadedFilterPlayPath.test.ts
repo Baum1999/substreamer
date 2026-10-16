@@ -45,7 +45,10 @@ jest.mock('../sslTrustService', () => ({ syncProxyUpstreams: jest.fn() }));
 
 // playerService importiert liveSyncService (registerPlayerControls); dessen
 // expo-crypto-Import hat im Jest-Environment keine Native-Bridge.
-jest.mock('../liveSyncService', () => ({ registerPlayerControls: jest.fn() }));
+jest.mock('../liveSyncService', () => ({
+  registerPlayerControls: jest.fn(),
+  maybePlayRemotelyOnOwner: jest.fn(() => false), // v2.5: Tap spielt lokal
+}));
 
 import type { Child } from 'subsonic-api';
 

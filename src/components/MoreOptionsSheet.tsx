@@ -43,6 +43,7 @@ import {
   toggleStar,
 } from '../services/moreOptionsService';
 import { deleteCachedItem } from '../services/musicCacheService';
+import { playTrack } from '../services/playerService';
 import {
   deletePlaylist,
   isVariousArtists,
@@ -51,6 +52,7 @@ import {
   type Playlist,
 } from '../services/subsonicService';
 import { addToPlaylistStore } from '../store/addToPlaylistStore';
+import { liveSyncStore } from '../store/liveSyncStore';
 import { scrobbleExclusionStore, type ScrobbleExclusionType } from '../store/scrobbleExclusionStore';
 import { createShareStore } from '../store/createShareStore';
 import { getOverride, mbidOverrideStore } from '../store/mbidOverrideStore';
@@ -440,6 +442,19 @@ export function MoreOptionsSheet() {
     }
   }, [entity, handleClose]);
 
+  // Live Sync: Ein Tap geht an den Owner der Session (Fernstart play_tracks).
+  // Dieser Eintrag erzwingt lokales Spielen — das lokale Play übernimmt die
+  // Session dann wie bisher implizit („Handy holt sich die Session zurück").
+  const remoteOwnerActive = liveSyncStore(
+    (s) => s.enabled && s.connected && !s.isOwner && !!s.group?.activeDeviceId,
+  );
+  const handlePlayOnThisDevice = useCallback(() => {
+    if (!entity || entity.type !== 'song') return;
+    const song = entity.item as Child;
+    handleClose();
+    void playTrack(song, [song], null, { localOnly: true });
+  }, [entity, handleClose]);
+
   const handleGoToArtist = useCallback(() => {
     if (!entity) return;
     handleClose();
@@ -668,6 +683,8 @@ export function MoreOptionsSheet() {
   // Play Next is song-only, and shows wherever Add to Queue does so both
   // "after current" and "at the end" sit side by side.
   const showPlayNext = !isPlayerSource && entity?.type === 'song';
+  // „Auf diesem Gerät abspielen" nur, wenn ein Tap sonst woanders hin ginge.
+  const showPlayLocal = !isPlayerSource && remoteOwnerActive && entity?.type === 'song';
   const showPlayMoreLikeThis = !offline && canPlayMoreLikeThis(entity);
   const showDetails = hasAlbumDetails(entity);
   const showTrackDetails = hasTrackDetails(entity);
@@ -698,7 +715,7 @@ export function MoreOptionsSheet() {
 
   const hasAnyOption =
     starrable || showRating || showAddToPlaylist || showAddQueueToPlaylist ||
-    showAddToQueue || showPlayNext || showPlayMoreLikeThis || showPlaySimilarArtistsMix ||
+    showAddToQueue || showPlayNext || showPlayLocal || showPlayMoreLikeThis || showPlaySimilarArtistsMix ||
     showPlayMoreByArtist || showDownload || showDownloadSong || showRemoveSongDownload ||
     showAlbumLink || showArtistLink || showShare || showDetails || showTrackDetails || showDelete ||
     showSaveTopSongsPlaylist || showSetMbid || showScrobbleExclusion;
@@ -759,6 +776,15 @@ export function MoreOptionsSheet() {
                     {t('noOptionsOffline')}
                   </Text>
                 </View>
+              )}
+
+              {/* Live Sync: Tap würde remote starten — lokaler Ausweg */}
+              {showPlayLocal && (
+                <MoreOptionsRow
+                  icon={<MaterialCommunityIcons name="speaker" size={22} color={colors.textPrimary} style={styles.optionIcon} />}
+                  label={t('liveSyncPlayOnThisDevice')}
+                  onPress={handlePlayOnThisDevice}
+                />
               )}
 
               {/* Favorite / Unfavorite */}

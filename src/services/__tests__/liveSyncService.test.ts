@@ -130,6 +130,20 @@ jest.mock('../../store/liveSyncStore', () => ({
   liveSyncStore: { getState: () => mockLiveSyncState },
 }));
 
+// play_tracks-Toast (v2.5): flashSuccess-Label prüfen ohne die echte Pill.
+const mockFlashSuccess = jest.fn();
+jest.mock('../../store/playbackToastStore', () => ({
+  playbackToastStore: { getState: () => ({ flashSuccess: mockFlashSuccess }) },
+}));
+
+jest.mock('../../i18n/i18n', () => ({
+  __esModule: true,
+  default: {
+    t: (key: string, opts?: { device?: string }) =>
+      opts?.device != null ? `${key}:${opts.device}` : key,
+  },
+}));
+
 jest.mock('../subsonicService', () => ({
   getApi: jest.fn(() => mockApi),
   normalizeServerUrl: (url: string) => url,
@@ -1747,6 +1761,61 @@ describe('liveSyncService P2P-Data-Plane (v1.3)', () => {
     expect(mockControls.skipToNext).toHaveBeenCalledTimes(1);
   });
 
+  it('sendet play_tracks bevorzugt über den Mesh (v2.5)', async () => {
+    service.registerPlayerControls(mockControls);
+    mockPlayerState.playbackState = 'paused';
+    await service.connect();
+    openSocket();
+    welcomeWith(PEER_ID, [PEER_ID]);
+    await completeHandshake(PEER_ID);
+
+    service.sendPlayTracks(['track-1', 'track-2'], 1);
+
+    expect(sentOf('command')).toHaveLength(0); // nicht übers Relay
+    const sent = initiatorChannel('livesync-command').sent.map((raw: string) =>
+      JSON.parse(raw),
+    );
+    expect(sent).toContainEqual({
+      type: 'command',
+      action: 'play_tracks',
+      queue: ['track-1', 'track-2'],
+      queueIndex: 1,
+    });
+  });
+
+  it('führt P2P play_tracks als Owner aus — Fernstart mit Queue (v2.5)', async () => {
+    service.registerPlayerControls(mockControls);
+    mockApi = {
+      getSong: async ({ id }: { id: string }) => ({ status: 'ok', song: { id } }),
+    };
+    mockPlayerState.playbackState = 'paused';
+    await service.connect();
+    openSocket();
+    welcomeWith('device-uuid-1', [PEER_ID]);
+    await completeHandshake(PEER_ID);
+
+    initiatorChannel('livesync-command').onmessage!({
+      data: JSON.stringify({
+        type: 'command',
+        action: 'play_tracks',
+        queue: ['track-a', 'track-b'],
+        queueIndex: 1,
+      }),
+    });
+    await flushMicrotasks();
+
+    expect(mockControls.restoreServerQueue).toHaveBeenCalledTimes(1);
+    const [children, index, position] = (mockControls.restoreServerQueue as any).mock.calls[0] as [
+      { id: string }[],
+      number,
+      number,
+    ];
+    expect(children.map((c) => c.id)).toEqual(['track-a', 'track-b']);
+    expect(index).toBe(1);
+    expect(position).toBe(0);
+    expect(mockControls.togglePlayPause).toHaveBeenCalledTimes(1);
+  });
+
   it('ignoriert P2P-Kommandos als Betrachter (nur der Owner führt aus)', async () => {
     service.registerPlayerControls(mockControls);
     mockPlayerState.playbackState = 'paused';
@@ -1780,5 +1849,198 @@ describe('liveSyncService P2P-Data-Plane (v1.3)', () => {
     for (const channel of pc.createdChannels) {
       expect(channel.readyState).toBe('closed');
     }
+  });
+});
+
+describe('liveSyncService: play_tracks-Fernstart (v2.5)', () => {
+  function ownerGroup() {
+    mockLiveSyncState.group = {
+      sessionId: 'default',
+      activeDeviceId: 'mac-1',
+      epoch: 3,
+      trackId: null,
+      positionMs: 0,
+      positionServerTs: Date.now(),
+      isPlaying: false,
+      volume: null,
+      queue: null,
+      queueIndex: null,
+      devices: [{ deviceId: 'mac-1', deviceName: 'MacBook', lastSeen: Date.now() }],
+    };
+  }
+
+  it('parseMeshMessage validiert play_tracks (Schema, Clamp, Ablehnung)', () => {
+    const { parseMeshMessage } = require('../liveSyncValidate');
+    expect(
+      parseMeshMessage({ type: 'command', action: 'play_tracks', queue: ['a', 'b'], queueIndex: 1 }),
+    ).toEqual({ type: 'command', action: 'play_tracks', queue: ['a', 'b'], queueIndex: 1 });
+    // queueIndex außerhalb -> 0
+    expect(
+      parseMeshMessage({ type: 'command', action: 'play_tracks', queue: ['a'], queueIndex: 9 }),
+    ).toEqual({ type: 'command', action: 'play_tracks', queue: ['a'], queueIndex: 0 });
+    expect(
+      parseMeshMessage({ type: 'command', action: 'play_tracks', queue: [], queueIndex: 0 }),
+    ).toBeNull();
+    expect(
+      parseMeshMessage({ type: 'command', action: 'play_tracks', queue: ['ok', 5], queueIndex: 0 }),
+    ).toBeNull();
+    expect(parseMeshMessage({ type: 'command', action: 'play_tracks' })).toBeNull();
+  });
+
+  /** fireAndForget-Ketten (fetch -> restoreServerQueue -> toggle) durchspülen. */
+  async function flushAsync(times = 12) {
+    for (let i = 0; i < times; i++) await Promise.resolve();
+  }
+
+  it('shouldRemotePlayToOwner nur wenn verbunden und ein anderes Gerät Owner ist', async () => {
+    await service.connect();
+    openSocket(); // connect() setzt connected selbst
+
+    expect(service.shouldRemotePlayToOwner()).toBe(false); // kein Owner
+
+    ownerGroup();
+    expect(service.shouldRemotePlayToOwner()).toBe(true);
+
+    mockLiveSyncState.connected = false;
+    expect(service.shouldRemotePlayToOwner()).toBe(false); // getrennt
+
+    mockLiveSyncState.connected = true;
+    mockLiveSyncState.isOwner = true;
+    expect(service.shouldRemotePlayToOwner()).toBe(false); // selbst Owner
+  });
+
+  it('sendPlayTracks geht über das Relay mit queue+queueIndex', async () => {
+    await service.connect();
+    openSocket();
+    ownerGroup();
+
+    service.sendPlayTracks(['track-1', 'track-2', 'track-3'], 1);
+
+    const msg = lastSent();
+    expect(msg.type).toBe('command');
+    expect(msg.action).toBe('play_tracks');
+    expect(msg.queue).toEqual(['track-1', 'track-2', 'track-3']);
+    expect(msg.queueIndex).toBe(1);
+    expect(msg.value).toBeUndefined();
+  });
+
+  it('sendPlayTracks kappt übergroße Queue auf den getippten Titel', async () => {
+    await service.connect();
+    openSocket();
+    ownerGroup();
+
+    const bigQueue = Array.from({ length: 20001 }, (_, i) => `t${i}`);
+    service.sendPlayTracks(bigQueue, 500);
+
+    const msg = lastSent();
+    expect(msg.queue).toEqual(['t500']);
+    expect(msg.queueIndex).toBe(0);
+  });
+
+  it('maybePlayRemotelyOnOwner sendet, toastet mit Gerätenamen und verbraucht den Tap', async () => {
+    await service.connect();
+    openSocket();
+
+    const sentBefore = mockWs.sent.length; // hello & co. zählen nicht mit
+
+    // Ohne Owner: lokal spielen
+    expect(service.maybePlayRemotelyOnOwner({ id: 'track-1' } as any, [{ id: 'track-1' } as any])).toBe(false);
+    expect(mockWs.sent.length).toBe(sentBefore);
+    expect(mockFlashSuccess).not.toHaveBeenCalled();
+
+    // Mit Owner: Fernstart + Toast mit Owner-Namen
+    ownerGroup();
+    mockLiveSyncState.connected = true;
+    const queue = [{ id: 'track-1' } as any, { id: 'track-2' } as any];
+    expect(service.maybePlayRemotelyOnOwner(queue[1], queue)).toBe(true);
+
+    const msg = lastSent();
+    expect(msg.action).toBe('play_tracks');
+    expect(msg.queue).toEqual(['track-1', 'track-2']);
+    expect(msg.queueIndex).toBe(1);
+    expect(mockFlashSuccess).toHaveBeenCalledWith('liveSyncSessionOwner:MacBook');
+  });
+
+  it('command_forward play_tracks lädt Songs als Owner, setzt Queue und spielt', async () => {
+    service.registerPlayerControls(mockControls);
+    mockApi = {
+      getSong: async ({ id }: { id: string }) => ({
+        status: 'ok',
+        song: { id, title: `Song ${id}` },
+      }),
+    };
+    await service.connect();
+    openSocket();
+    receive({
+      type: 'welcome',
+      group: {
+        activeDeviceId: 'device-uuid-1', // wir selbst → Owner
+        epoch: 1,
+        trackId: 'x',
+        positionMs: 0,
+        positionServerTs: Date.now(),
+        isPlaying: false,
+        queue: null,
+        queueIndex: null,
+        devices: [],
+      },
+    });
+    mockPlayerState.playbackState = 'paused';
+
+    receive({
+      type: 'command_forward',
+      action: 'play_tracks',
+      queue: ['track-a', 'track-b', 'track-c'],
+      queueIndex: 2,
+    });
+
+    await flushAsync();
+
+    expect(mockControls.restoreServerQueue).toHaveBeenCalledTimes(1);
+    const [children, index, position] = (mockControls.restoreServerQueue as any).mock.calls[0] as [
+      { id: string }[],
+      number,
+      number,
+    ];
+    expect(children.map((c: { id: string }) => c.id)).toEqual(['track-a', 'track-b', 'track-c']);
+    expect(index).toBe(2);
+    expect(position).toBe(0);
+    expect(mockControls.togglePlayPause).toHaveBeenCalledTimes(1);
+  });
+
+  it('command_forward play_tracks spielt nicht weiter, wenn schon läuft', async () => {
+    service.registerPlayerControls(mockControls);
+    mockApi = {
+      getSong: async ({ id }: { id: string }) => ({ status: 'ok', song: { id } }),
+    };
+    await service.connect();
+    openSocket();
+    receive({
+      type: 'welcome',
+      group: {
+        activeDeviceId: 'device-uuid-1',
+        epoch: 1,
+        trackId: 'x',
+        positionMs: 0,
+        positionServerTs: Date.now(),
+        isPlaying: false,
+        queue: null,
+        queueIndex: null,
+        devices: [],
+      },
+    });
+    mockPlayerState.playbackState = 'playing';
+
+    receive({
+      type: 'command_forward',
+      action: 'play_tracks',
+      queue: ['track-a'],
+      queueIndex: 0,
+    });
+
+    await flushAsync();
+
+    expect(mockControls.restoreServerQueue).toHaveBeenCalledTimes(1);
+    expect(mockControls.togglePlayPause).not.toHaveBeenCalled();
   });
 });

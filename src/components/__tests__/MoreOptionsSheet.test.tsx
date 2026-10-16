@@ -15,6 +15,8 @@ type CachedItem =
 let mockCachedItems: Record<string, CachedItem> = {};
 let mockOfflineMode = false;
 let mockDownloadStatus: 'none' | 'queued' | 'downloading' | 'partial' | 'complete' = 'none';
+/** Live Sync v2.5: true = ein anderes Gerät ist Owner der abonnierten Session. */
+let mockRemoteOwnerActive = false;
 
 /* ------------------------------------------------------------------ */
 /*  Mocks                                                              */
@@ -164,6 +166,21 @@ jest.mock('../../db/repository/details', () => ({ getArtistBioRow: jest.fn() }))
 jest.mock('../../db/repository/playlists', () => ({ deletePlaylist: jest.fn() }));
 jest.mock('../../db/detailNotifier', () => ({ bumpDetailChanged: jest.fn() }));
 jest.mock('../../services/addToPlaylistService', () => ({ addTargetToPlaylist: jest.fn() }));
+// Live Sync v2.5: Fernstart-Umleitung steckt in playerService (expo-lastig, hier
+// gemockt); der Langpress-Ausweg ruft playTrack mit localOnly auf.
+jest.mock('../../services/playerService', () => ({ playTrack: jest.fn() }));
+jest.mock('../../store/liveSyncStore', () => ({
+  liveSyncStore: Object.assign(
+    (sel: (s: { enabled: boolean; connected: boolean; isOwner: boolean; group: unknown }) => unknown) =>
+      sel({
+        enabled: mockRemoteOwnerActive,
+        connected: mockRemoteOwnerActive,
+        isOwner: false,
+        group: mockRemoteOwnerActive ? { activeDeviceId: 'mac-1' } : null,
+      }),
+    { getState: () => ({}) },
+  ),
+}));
 
 import { MoreOptionsSheet } from '../MoreOptionsSheet';
 import { moreOptionsStore, type MoreOptionsSource } from '../../store/moreOptionsStore';
@@ -200,9 +217,12 @@ beforeEach(() => {
   mockCachedItems = {};
   mockOfflineMode = false;
   mockDownloadStatus = 'none';
+  mockRemoteOwnerActive = false;
   moreOptionsStore.setState({ visible: false, entity: null, source: 'default' });
   playlistActivityStore.setState({ lastUsedAt: {}, lastAdded: null });
   (addTargetToPlaylist as jest.Mock).mockClear();
+  const { playTrack } = require('../../services/playerService');
+  (playTrack as jest.Mock).mockClear();
 });
 
 /* ------------------------------------------------------------------ */
@@ -343,5 +363,36 @@ describe('MoreOptionsSheet — quick add to the playlist most recently added to'
     showSong();
     const { queryByText } = render(<MoreOptionsSheet />);
     expect(queryByText('Add to “Road Trip”')).toBeNull();
+  });
+});
+
+describe('MoreOptionsSheet — Live Sync „Auf diesem Gerät abspielen" (v2.5)', () => {
+  it('shows the local-play escape hatch when another device owns the session', () => {
+    mockRemoteOwnerActive = true;
+    showSong();
+    const { queryByText } = render(<MoreOptionsSheet />);
+    expect(queryByText('Play on this device')).toBeTruthy();
+  });
+
+  it('hides it when the tap would play locally anyway (no remote owner)', () => {
+    showSong();
+    const { queryByText } = render(<MoreOptionsSheet />);
+    expect(queryByText('Play on this device')).toBeNull();
+  });
+
+  it('pressing it plays locally with localOnly (bypasses the remote redirect)', () => {
+    mockRemoteOwnerActive = true;
+    showSong();
+    const { getByText } = render(<MoreOptionsSheet />);
+    fireEvent.press(getByText('Play on this device'));
+
+    const { playTrack } = require('../../services/playerService');
+    expect(playTrack).toHaveBeenCalledTimes(1);
+    const [track, queue, playlistId, opts] = (playTrack as jest.Mock).mock.calls[0];
+    expect(track.id).toBe('s1');
+    expect(queue).toHaveLength(1);
+    expect(queue[0].id).toBe('s1');
+    expect(playlistId).toBeNull();
+    expect(opts).toEqual({ localOnly: true });
   });
 });

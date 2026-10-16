@@ -1043,6 +1043,7 @@
   "liveSyncVolume": "Lautstärke",
   "liveSyncQueue": "Warteschlange",
   "liveSyncHandoff": "Hier abspielen",
+  "liveSyncPlayOnThisDevice": "Auf diesem Gerät abspielen",
   "liveSyncOwnerBadge": "Spielt gerade",
   "liveSyncSessionsTitle": "Play-Sessions",
   "liveSyncSharedSession": "Gemeinsame Session",

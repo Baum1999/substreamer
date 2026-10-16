@@ -15,6 +15,8 @@ export const MAX_CANDIDATE_CHARS = 2_000;
 export const MAX_DEVICE_ID_CHARS = 128;
 /** Obergrenze für Queue-Indizes (play_index/remove) — plausible Playlisten. */
 const MAX_QUEUE_INDEX = 100_000;
+/** Obergrenze der play_tracks-Queue — deckt sich mit MAX_QUEUE_LENGTH des Relays (PROTOCOL.md v2.5). */
+export const MAX_PLAY_TRACKS_QUEUE = 20_000;
 // seek-Ziel in ms: nicht negativ, höchstens 7 Tage
 const MAX_SEEK_MS = 7 * 24 * 60 * 60 * 1000;
 // Lautstärke ist 0..1 (PROTOCOL.md v1.2)
@@ -39,6 +41,9 @@ export type MeshCommandAction =
 
 export type MeshMessage =
   | { action: MeshCommandAction; type: 'command'; value?: number | string }
+  // play_tracks (v2.5): Queue-Fernstart — queue/queueIndex statt value.
+  // Eigene Variante, damit sich die Union per action taggen lässt.
+  | { action: 'play_tracks'; queue: string[]; queueIndex: number; type: 'command' }
   | { activeDeviceId: string; epoch: number; type: 'state' }
   | { t0: number; type: 'clock_ping' }
   | { t0: number; t1: number; type: 'clock_pong' };
@@ -140,6 +145,31 @@ export function parseMeshMessage(data: unknown): MeshMessage | null {
           return isValidDeviceId(data.value)
             ? { action: 'add', type: 'command', value: data.value }
             : null;
+        case 'play_tracks': {
+          // v2.5: Fernstart mit Queue — queue/queueIndex statt value.
+          // Relay-Weg: das Relay hat beides bereits validiert. P2P-Weg: wir hier.
+          if (
+            !Array.isArray(data.queue) ||
+            data.queue.length === 0 ||
+            data.queue.length > MAX_PLAY_TRACKS_QUEUE ||
+            !data.queue.every((id: unknown) => isValidDeviceId(id))
+          ) {
+            return null;
+          }
+          const queueIndex =
+            typeof data.queueIndex === 'number' &&
+            Number.isInteger(data.queueIndex) &&
+            data.queueIndex >= 0 &&
+            data.queueIndex < data.queue.length
+              ? data.queueIndex
+              : 0;
+          return {
+            action: 'play_tracks',
+            queue: data.queue,
+            queueIndex,
+            type: 'command',
+          };
+        }
         default:
           return null;
       }

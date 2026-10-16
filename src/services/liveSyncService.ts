@@ -45,7 +45,9 @@ import {
   type HardwareRoute,
   type LiveSyncGroupState,
 } from '../store/liveSyncStore';
+import { playbackToastStore } from '../store/playbackToastStore';
 import { playerStore } from '../store/playerStore';
+import i18n from '../i18n/i18n';
 import { fireAndForget } from '../utils/fireAndForget';
 import {
   HW_FAILOVER_PROBE_KIND,
@@ -58,7 +60,7 @@ import {
 } from '../utils/hwFailover';
 import { audioRouteToHardwareRoute, hardwareRouteKey } from '../utils/hardwareRoutes';
 import { LivesyncMesh, type MeshMessageEvent } from './liveSyncMesh';
-import { parseMeshMessage } from './liveSyncValidate';
+import { MAX_PLAY_TRACKS_QUEUE, parseMeshMessage } from './liveSyncValidate';
 import { getApi, normalizeServerUrl } from './subsonicService';
 import type { Child } from './subsonicService';
 import { withTimeout } from '../utils/withTimeout';
@@ -657,7 +659,11 @@ function handleMeshMessage({ data, fromDeviceId }: MeshMessageEvent): void {
     case 'command':
       // Kommando-Ausführung auf dem Owner — identisch für Relay-Weg
       // (command_forward) und P2P-Weg (command via DataChannel).
-      handleCommandForward(msg.action, msg.value);
+      if (msg.action === 'play_tracks') {
+        handleCommandForward(msg.action, undefined, msg.queue, msg.queueIndex);
+      } else {
+        handleCommandForward(msg.action, msg.value);
+      }
       return;
     case 'state':
       // Epoch/Owner entscheidet zentral das Relay (Split-Brain-Schutz,
@@ -850,6 +856,102 @@ export function sendCommand(action: RemoteCommandAction, value?: number | string
 }
 
 /**
+ * Fernstart beim Owner (PROTOCOL.md v2.5): queue (trackIds) + queueIndex statt
+ * value — der Owner lädt die Metadaten selbst, ersetzt seine Queue und spielt
+ * ab queueIndex. Wie sendCommand bevorzugt P2P (WebRTC DataChannel), sonst über
+ * das Relay, das queue/queueIndex validiert und weiterreicht.
+ */
+export function sendPlayTracks(queue: string[], queueIndex: number): void {
+  // Das Relay verwirft Queues über MAX_PLAY_TRACKS_QUEUE stumm — bei
+  // übergroßem Kontext (pathologischer Fall) nur den getippten Titel senden
+  // statt den Befehl komplett zu verlieren.
+  let effectiveQueue = queue;
+  let effectiveIndex = queueIndex;
+  if (queue.length > MAX_PLAY_TRACKS_QUEUE) {
+    const trackId = queue[queueIndex] ?? queue[0];
+    if (!trackId) return;
+    console.warn('[LiveSync] play_tracks queue too large, sending tapped track only');
+    effectiveQueue = [trackId];
+    effectiveIndex = 0;
+  }
+  const owner = liveSyncStore.getState().group?.activeDeviceId ?? null;
+  if (
+    owner &&
+    mesh?.send(owner, 'command', {
+      type: 'command',
+      action: 'play_tracks',
+      queue: effectiveQueue,
+      queueIndex: effectiveIndex,
+    })
+  ) {
+    return;
+  }
+  send({
+    type: 'command',
+    action: 'play_tracks',
+    queue: effectiveQueue,
+    queueIndex: effectiveIndex,
+  });
+}
+
+/**
+ * Soll ein Titeltap an den Owner der abonnierten Session gehen statt lokal
+ * spielen? Ja, wenn Live-Sync aktiv + verbunden und ein ANDERES Gerät gerade
+ * Owner ist (der Tap startet dann dort — „Handy als Fernbedienung").
+ */
+export function shouldRemotePlayToOwner(): boolean {
+  const state = liveSyncStore.getState();
+  return (
+    state.enabled &&
+    state.connected &&
+    !state.isOwner &&
+    !!state.group?.activeDeviceId
+  );
+}
+
+/**
+ * Titeltap fernstarten, wenn ein anderes Gerät die abonnierte Session besitzt:
+ * play_tracks (Titel + Kontext-Queue) an den Owner senden und kurz per Toast
+ * bestätigen, wo es jetzt spielt. Gibt true zurück, wenn der Tap verbraucht
+ * wurde — der Aufrufer (playTrack) darf dann lokal nichts anfassen.
+ */
+export function maybePlayRemotelyOnOwner(track: Child, queue: Child[]): boolean {
+  if (!shouldRemotePlayToOwner()) return false;
+  sendPlayTracks(queue.map((c) => c.id), Math.max(0, queue.indexOf(track)));
+  const { group } = liveSyncStore.getState();
+  const ownerName = group?.devices.find((d) => d.deviceId === group.activeDeviceId)?.deviceName;
+  playbackToastStore.getState().flashSuccess(
+    i18n.t('liveSyncSessionOwner', { device: ownerName ?? '' }),
+  );
+  return true;
+}
+
+/**
+ * Songs zu einer Liste von trackIds parallel (chunked) vom eigenen Server
+ * laden. Das Relay transportiert bewusst nur IDs — Metadaten holt sich jedes
+ * Gerät selbst (Owner-fetch-Prinzip). Reihenfolge = Erstvorkommen, Duplikate
+ * werden entfernt.
+ */
+async function fetchChildrenByIds(api: NonNullable<ReturnType<typeof getApi>>, trackIds: string[]): Promise<Child[]> {
+  const children: Child[] = [];
+  const uniqueIds = [...new Set(trackIds)];
+  const CHUNK_SIZE = 8;
+  for (let i = 0; i < uniqueIds.length; i += CHUNK_SIZE) {
+    const chunk = uniqueIds.slice(i, i + CHUNK_SIZE);
+    const results = await Promise.allSettled(
+      chunk.map(async (id) => {
+        const response = await api.getSong({ id });
+        return response.status === 'ok' ? response.song : null;
+      }),
+    );
+    for (const result of results) {
+      if (result.status === 'fulfilled' && result.value) children.push(result.value);
+    }
+  }
+  return children;
+}
+
+/**
  * Nahtloser Takeover (PROTOCOL.md v1.1): die grantete Queue per trackId vom
  * eigenen Server laden, an queueIndex/position einsteigen und bei isPlaying
  * weiterplayen. Metadaten holt sich jedes Gerät selbst — das Relay
@@ -885,21 +987,7 @@ async function resumeRemoteSession(msg: {
       msg.positionMs + (msg.isPlaying ? Date.now() - msg.positionServerTs : 0),
     ) / 1000;
 
-  const children: Child[] = [];
-  const uniqueIds = [...new Set(trackIds)];
-  const CHUNK_SIZE = 8;
-  for (let i = 0; i < uniqueIds.length; i += CHUNK_SIZE) {
-    const chunk = uniqueIds.slice(i, i + CHUNK_SIZE);
-    const results = await Promise.allSettled(
-      chunk.map(async (id) => {
-        const response = await api.getSong({ id });
-        return response.status === 'ok' ? response.song : null;
-      }),
-    );
-    for (const result of results) {
-      if (result.status === 'fulfilled' && result.value) children.push(result.value);
-    }
-  }
+  const children: Child[] = await fetchChildrenByIds(api, trackIds);
   if (children.length === 0) {
     console.warn('[LiveSync] resume-takeover failed: songs not found');
     return;
@@ -927,8 +1015,14 @@ async function resumeRemoteSession(msg: {
 /**
  * command_forward: Befehl eines Betrachters ausführen (nur als Owner).
  * Remote-Aktionen dürfen keinen impliziten Takeover nach sich ziehen.
+ * queue/queueIndex werden nur bei action 'play_tracks' (v2.5) belegt.
  */
-function handleCommandForward(action: string, value?: unknown): void {
+function handleCommandForward(
+  action: string,
+  value?: unknown,
+  queue?: string[],
+  queueIndex?: number,
+): void {
   if (!isOwner || !playerControls) return;
   suppressAutoTakeover();
   const { playbackState } = playerStore.getState();
@@ -986,6 +1080,43 @@ function handleCommandForward(action: string, value?: unknown): void {
         );
       }
       break;
+    case 'play_tracks': {
+      // Fernstart mit Queue (v2.5): ein Betrachter hat einen Titel getippt —
+      // der Owner lädt die Metadaten selbst, ersetzt seine Queue und spielt
+      // ab queueIndex sofort los.
+      const trackIds = queue ?? [];
+      if (trackIds.length === 0) return;
+      const index =
+        typeof queueIndex === 'number' && Number.isInteger(queueIndex) && queueIndex >= 0
+          ? queueIndex
+          : 0;
+      fireAndForget(
+        (async () => {
+          const api = getApi();
+          if (!api) {
+            console.warn('[LiveSync] play_tracks skipped: no API (offline?)');
+            return;
+          }
+          const children = await fetchChildrenByIds(api, trackIds);
+          if (children.length === 0) {
+            console.warn('[LiveSync] play_tracks failed: songs not found');
+            return;
+          }
+          suppressAutoTakeover();
+          const restored = await playerControls!.restoreServerQueue(
+            children,
+            index < children.length ? index : 0,
+            0,
+          );
+          if (restored && playbackState !== 'playing') {
+            suppressAutoTakeover();
+            await playerControls!.togglePlayPause();
+          }
+        })(),
+        'livesync-command-play-tracks',
+      );
+      break;
+    }
     default:
       console.warn('[LiveSync] Unknown command action:', action);
   }
@@ -1126,7 +1257,7 @@ function handleMessage(raw: string): void {
       epoch = msg.epoch;
       break;
     case 'command_forward':
-      handleCommandForward(msg.action, msg.value);
+      handleCommandForward(msg.action, msg.value, msg.queue, msg.queueIndex);
       break;
     case 'stale':
       setOwnerState(false);
