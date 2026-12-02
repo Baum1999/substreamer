@@ -25,6 +25,7 @@ jest.mock('../../../services/liveSyncService', () => ({
   createSession: jest.fn(),
   switchSession: jest.fn(),
   requestTakeover: jest.fn(),
+  requestHandoff: jest.fn(),
 }));
 
 import { act, fireEvent, render, screen } from '@testing-library/react-native';
@@ -33,6 +34,7 @@ import { Linking } from 'react-native';
 import { SHEET_TITLE } from '../copy';
 import { RoutePickerSheet } from '../RoutePickerSheet';
 import { useRoutePickerStore } from '../useRoutePickerStore';
+import { deviceIdentityStore } from '../../../store/deviceIdentityStore';
 import {
   liveSyncStore,
   type LiveSyncGroupState,
@@ -351,6 +353,76 @@ describe('RoutePickerSheet: Live Sync takeover', () => {
     act(() => useRoutePickerStore.getState().open());
     render(<RoutePickerSheet />);
     expect(screen.queryByText('Play here')).toBeNull();
+    await flush();
+  });
+});
+
+describe('RoutePickerSheet: Live Sync devices', () => {
+  const selfDeviceId = deviceIdentityStore.getState().deviceId;
+  const group = {
+    sessionId: 'default',
+    activeDeviceId: selfDeviceId,
+    epoch: 1,
+    trackId: 'track-1',
+    positionMs: 0,
+    positionServerTs: 0,
+    isPlaying: true,
+    volume: 1,
+    queue: ['track-1'],
+    queueIndex: 0,
+    devices: [
+      { deviceId: selfDeviceId, deviceName: 'Fairphone', lastSeen: 0 },
+      { deviceId: 'stereo', deviceName: 'Stereoanlage', lastSeen: 0 },
+      { deviceId: 'mac', deviceName: 'Mac - Feishin', lastSeen: 0 },
+    ],
+  } as LiveSyncGroupState;
+
+  beforeEach(() => {
+    liveSyncService.requestHandoff.mockClear();
+    act(() => useRoutePickerStore.getState().close());
+    liveSyncStore.setState({
+      enabled: true,
+      connected: true,
+      isOwner: true,
+      sessions: [],
+      group,
+    });
+  });
+
+  afterEach(() => {
+    act(() => useRoutePickerStore.getState().close());
+    liveSyncStore.setState({ group: null, isOwner: false });
+  });
+
+  it('listet die uebrigen Geraete und uebergibt die Session beim Antippen', async () => {
+    act(() => useRoutePickerStore.getState().open());
+    render(<RoutePickerSheet />);
+    expect(screen.queryByTestId(`livesync-device-row-${selfDeviceId}`)).toBeNull();
+    expect(screen.getByTestId('livesync-device-row-mac')).toBeTruthy();
+    fireEvent.press(screen.getByText('Stereoanlage'));
+    expect(liveSyncService.requestHandoff).toHaveBeenCalledWith('stereo', { resume: true });
+    expect(useRoutePickerStore.getState().isOpen).toBe(false);
+    await flush();
+  });
+
+  it('listet das spielende Geraet nicht doppelt', async () => {
+    liveSyncStore.setState({ isOwner: false, group: { ...group, activeDeviceId: 'mac' } });
+    act(() => useRoutePickerStore.getState().open());
+    render(<RoutePickerSheet />);
+    expect(screen.getAllByText('Mac - Feishin')).toHaveLength(1);
+    expect(screen.queryByTestId('livesync-device-row-mac')).toBeNull();
+    expect(screen.getByTestId('livesync-device-row-stereo')).toBeTruthy();
+    await flush();
+  });
+
+  it.each([
+    ['Live Sync aus ist', { enabled: false }],
+    ['keine Verbindung besteht', { connected: false }],
+  ])('zeigt keine Geraete, wenn %s', async (_label, state) => {
+    liveSyncStore.setState(state);
+    act(() => useRoutePickerStore.getState().open());
+    render(<RoutePickerSheet />);
+    expect(screen.queryAllByTestId(/livesync-device-row-/)).toHaveLength(0);
     await flush();
   });
 });

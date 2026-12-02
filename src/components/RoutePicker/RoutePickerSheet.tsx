@@ -5,7 +5,12 @@ import { Linking, Platform, Pressable, StyleSheet, Text, View } from 'react-nati
 import { Cast, useAudioRoute } from 'react-native-queue-player';
 import { useTranslation } from 'react-i18next';
 
-import { createSession, requestTakeover, switchSession } from '../../services/liveSyncService';
+import {
+  createSession,
+  requestHandoff,
+  requestTakeover,
+  switchSession,
+} from '../../services/liveSyncService';
 import { deviceIdentityStore } from '../../store/deviceIdentityStore';
 import { DEFAULT_SESSION_ID, liveSyncStore } from '../../store/liveSyncStore';
 import { audioRouteToHardwareRoute, hardwareRouteKey } from '../../utils/hardwareRoutes';
@@ -177,6 +182,7 @@ function RoutePickerContent({ theme: t, onClose }: { theme: RoutePickerTheme; on
         {merged.displayOnly.map((r) => (
           <PeerRouteRow key={`peer-${r.protocol}-${r.name}`} route={r} theme={t} />
         ))}
+        <LiveSyncDeviceRows theme={t} onClose={onClose} />
       </View>
       {showSearching && (
         <View style={styles.empty}>
@@ -288,6 +294,65 @@ function LiveSyncTakeoverRow({
       </Pressable>
     </View>
   );
+}
+
+/**
+ * Live Sync: die übrigen Geräte der Session, die gerade nicht spielen (z. B. die
+ * Stereoanlage am NAS). Antippen übergibt die Session dorthin; das spielende
+ * Gerät steht in LiveSyncTakeoverRow.
+ */
+function LiveSyncDeviceRows({
+  theme,
+  onClose,
+}: {
+  theme: RoutePickerTheme;
+  onClose: () => void;
+}) {
+  const { t } = useTranslation();
+
+  const enabled = liveSyncStore((s) => s.enabled);
+  const connected = liveSyncStore((s) => s.connected);
+  const group = liveSyncStore((s) => s.group);
+  const selfDeviceId = deviceIdentityStore((s) => s.deviceId);
+
+  const handleHandoff = useCallback(
+    (deviceId: string) => {
+      requestHandoff(deviceId, { resume: true });
+      onClose();
+    },
+    [onClose],
+  );
+
+  if (!enabled || !connected || !group) return null;
+
+  return group.devices
+    .filter((d) => d.deviceId !== selfDeviceId && d.deviceId !== group.activeDeviceId)
+    .map((device) => (
+      <Pressable
+        key={device.deviceId}
+        testID={`livesync-device-row-${device.deviceId}`}
+        onPress={() => handleHandoff(device.deviceId)}
+        accessibilityRole="button"
+        accessibilityLabel={`${t('liveSyncHandoff')}: ${device.deviceName}`}
+        style={({ pressed }) => [
+          styles.row,
+          { borderBottomColor: theme.border },
+          pressed && { backgroundColor: theme.surface },
+        ]}
+      >
+        <View style={[styles.iconBox, { backgroundColor: theme.surface }]}>
+          <MaterialCommunityIcons name="devices" size={22} color={theme.text} />
+        </View>
+        <View style={styles.labelStack}>
+          <Text style={{ color: theme.text, fontSize: 15, fontWeight: '600' }} numberOfLines={1}>
+            {device.deviceName}
+          </Text>
+        </View>
+        <Text style={{ color: theme.accent, fontSize: 13, fontWeight: '600' }}>
+          {t('liveSyncHandoff')}
+        </Text>
+      </Pressable>
+    ));
 }
 
 /**
