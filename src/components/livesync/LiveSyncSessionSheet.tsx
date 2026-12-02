@@ -307,6 +307,11 @@ export function LiveSyncSessionSheet() {
                 </View>
               );
             })}
+            {isOwner && group.devices.length > 1 && (
+              <Text style={[styles.deviceHint, { color: colors.textSecondary }]}>
+                {t('liveSyncDevicesHint')}
+              </Text>
+            )}
           </View>
         )}
       </View>
@@ -364,5 +369,6 @@ const styles = StyleSheet.create({
   },
   deviceInfo: { flex: 1, gap: 1 },
   deviceName: { fontSize: 14, fontWeight: '500' },
+  deviceHint: { fontSize: 12, marginTop: 6 },
   pressed: { opacity: 0.6 },
 });

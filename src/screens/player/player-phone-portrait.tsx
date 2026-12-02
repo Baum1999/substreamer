@@ -40,6 +40,7 @@ import { ShuffleButton } from '@/components/ShuffleButton';
 import { ShuffleOverlay } from '@/components/ShuffleOverlay';
 import { SkipIntervalButton } from '@/components/SkipIntervalButton';
 import { SleepTimerButton } from '@/components/SleepTimerButton';
+import { LiveSyncDevicesButton } from '@/components/livesync/LiveSyncDevicesButton';
 import {
   LiveSyncRemotePlayer,
   useRemoteMirrorActive,
@@ -579,7 +580,12 @@ const PlayerContent = memo(function PlayerContent({
             >
               {currentTrack.artist ?? t('unknownArtist')}
             </Text>
-            <CastButton />
+            {/* Beide Zeilen teilen sich eine Höhe: kein zusätzlicher Platz im
+                Höhenbudget des Players (getPlayerSize reserviert feste Werte). */}
+            <View style={styles.audioRouteRow}>
+              <CastButton />
+              <LiveSyncDevicesButton />
+            </View>
           </View>
           <FavoriteButton trackId={currentTrack.id} style={styles.favoriteButton} />
         </View>
@@ -944,6 +950,12 @@ const styles = StyleSheet.create({
   trackInfoText: {
     flex: 1,
     minWidth: 0,
+  },
+  audioRouteRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 10,
   },
   trackTitle: {
     fontSize: 22,

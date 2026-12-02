@@ -340,7 +340,7 @@ describe('RoutePickerSheet: Live Sync takeover', () => {
     act(() => useRoutePickerStore.getState().open());
     render(<RoutePickerSheet />);
     expect(screen.getByText('Mac - Feishin')).toBeTruthy();
-    fireEvent.press(screen.getByText('Take over & play'));
+    fireEvent.press(screen.getByText('Play here'));
     expect(liveSyncService.requestTakeover).toHaveBeenCalledWith({ resume: true });
     expect(useRoutePickerStore.getState().isOpen).toBe(false);
     await flush();
@@ -350,7 +350,7 @@ describe('RoutePickerSheet: Live Sync takeover', () => {
     liveSyncStore.setState({ isOwner: true });
     act(() => useRoutePickerStore.getState().open());
     render(<RoutePickerSheet />);
-    expect(screen.queryByText('Take over & play')).toBeNull();
+    expect(screen.queryByText('Play here')).toBeNull();
     await flush();
   });
 });
